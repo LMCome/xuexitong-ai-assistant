@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通AI助手
 // @namespace    askAuto
-// @version      3.4.0
+// @version      3.5.0
 // @author       XZS
 // @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
@@ -88,6 +88,7 @@
 		debugger: false,
 		autoAnswer: true,
 		autoVideo: true,
+		videoSpeed: "2",
 		autoJump: true,
 		autoSubmit: true,
 		thtoken: "",
@@ -182,6 +183,21 @@
 					type: "switch",
 					value: defaultConfig$1.autoVideo,
 					desc: "开启后，会自动观看视频"
+				},
+				{
+					name: "videoSpeed",
+					label: "视频倍速",
+					type: "select",
+					options: [
+						{ name: "1x", value: "1" },
+						{ name: "1.5x", value: "1.5" },
+						{ name: "2x（默认）", value: "2" },
+						{ name: "3x", value: "3" },
+						{ name: "4x", value: "4" },
+						{ name: "8x", value: "8" }
+					],
+					value: defaultConfig$1.videoSpeed,
+					desc: "默认 2x；播放器内置菜单只有 2x 时脚本也会直接设更高倍速，若被平台限制会按实际倍速播放并提示"
 				},
 				{
 					name: "autoJump",
@@ -719,7 +735,7 @@
 									type: "checkbox",
 									role: "switch",
 									"aria-describedby": `mf-${field.name}-help`
-								}, null, 8, _hoisted_7$2)), [[vue.vModelCheckbox, draft[field.name]]]) : field.type === "select" ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("select", {key: "sel-" + field.name, id: `mf-${field.name}`, class: "mf-input mf-select", "aria-describedby": `mf-${field.name}-help`, onChange: ($event) => onProviderChange($event.target.value)}, [((0, vue.openBlock)(true), (0, vue.createElementBlock)(vue.Fragment, null, (0, vue.renderList)(AI_PROVIDERS, (p) => {return (0, vue.createElementVNode)("option", {key: p.name, value: p.name, selected: draft[field.name] === p.name}, (0, vue.toDisplayString)(p.name), 8, ["selected"]);}), 128))])) : field.type === "number" ? (0, vue.withDirectives)(((0, vue.openBlock)(), (0, vue.createElementBlock)("input", {
+								}, null, 8, _hoisted_7$2)), [[vue.vModelCheckbox, draft[field.name]]]) : field.type === "select" ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("select", { key: "sel-" + field.name, id: `mf-${field.name}`, class: "mf-input mf-select", "aria-describedby": `mf-${field.name}-help`, onChange: ($event) => field.options ? (draft[field.name] = $event.target.value) : onProviderChange($event.target.value) }, [ ((0, vue.openBlock)(true), (0, vue.createElementBlock)(vue.Fragment, null, (0, vue.renderList)(field.options || AI_PROVIDERS, (p) => { const pv = p.value != null ? p.value : p.name; return (0, vue.createElementVNode)("option", { key: pv, value: pv, selected: String(draft[field.name]) === String(pv) }, (0, vue.toDisplayString)(p.name), 8, ["selected"]); }), 128)) ])) : field.type === "number" ? (0, vue.withDirectives)(((0, vue.openBlock)(), (0, vue.createElementBlock)("input", {
 									key: 1,
 									id: `mf-${field.name}`,
 									"onUpdate:modelValue": ($event) => draft[field.name] = $event,
@@ -4115,18 +4131,110 @@ var isUsableAnswer = function(item, questionData) {
 			});
 		}
 		async video(iframeWindow) {
-			this.askStore.reset(), this.askStore.task.name = "视频", this.askStore.task.video.status = 1, await waitElementLoaded(iframeWindow, "#video_html5_api"), console.log("视频加载完成");
-			const player = iframeWindow.videojs("video_html5_api"), playerButton = iframeWindow.document.querySelector(".vjs-big-play-button");
-			player.muted(true), player.playbackRate(2), player.play(), await new Promise((resolve) => {
+			this.askStore.reset(), this.askStore.task.name = "视频", this.askStore.task.video.status = 1;
+			await waitElementLoaded(iframeWindow, "#video_html5_api");
+			console.log("视频加载完成");
+			const cfg = getConfig();
+			const configured = Number(cfg.videoSpeed);
+			const speed = Number.isFinite(configured) && configured >= 1 ? Math.min(16, configured) : 2;
+			const player = iframeWindow.videojs("video_html5_api");
+			const playerButton = iframeWindow.document.querySelector(".vjs-big-play-button");
+			const videoEl = iframeWindow.document.getElementById("video_html5_api") || (player && typeof player.el === "function" && player.el() && player.el().querySelector("video"));
+			const applySpeed = () => {
+				try {
+					if (videoEl) {
+						videoEl.defaultPlaybackRate = speed;
+						videoEl.playbackRate = speed;
+					}
+					if (player && typeof player.playbackRate === "function") player.playbackRate(speed);
+				} catch (e) {
+					console.warn("[视频] 设置倍速失败:", e && e.message ? e.message : e);
+				}
+				const actual = Number(videoEl && videoEl.playbackRate);
+				if (Number.isFinite(actual) && actual > 0) return actual;
+				try { return player && typeof player.playbackRate === "function" ? Number(player.playbackRate()) || 0 : 0; } catch (e2) { return 0; }
+			};
+			player.muted(true);
+			applySpeed();
+			this.askStore.log("视频倍速已设置为 " + speed + "x", "success");
+			player.play();
+			await new Promise((resolve) => {
+				let done = false, endedAt = 0, limitNotified = false, lastEnforce = Date.now();
+				const finish = (msg) => {
+					if (done) return;
+					done = true;
+					clearInterval(intervalId);
+					if (typeof player.off === "function") {
+						try { player.off("ended", onEnded); } catch (e) {}
+						try { player.off("ratechange", onRateChange); } catch (e) {}
+					}
+					if (videoEl && videoEl.removeEventListener) {
+						try { videoEl.removeEventListener("ratechange", onRateChange); } catch (e) {}
+					}
+					if (msg) console.log(msg);
+					resolve();
+				};
+				const onEnded = () => {
+					if (!endedAt) endedAt = Date.now();
+					try { if (typeof player.pause === "function") player.pause(); } catch (e) {}
+				};
+				const onRateChange = () => {
+					if (done) return;
+					const now = Date.now();
+					if (now - lastEnforce < 500) return;
+					const actual = Number(videoEl && videoEl.playbackRate);
+					if (Number.isFinite(actual) && Math.abs(actual - speed) > 0.02) {
+						lastEnforce = now;
+						applySpeed();
+					}
+				};
+				if (typeof player.on === "function") player.on("ended", onEnded);
+				if (videoEl && videoEl.addEventListener) videoEl.addEventListener("ratechange", onRateChange);
 				const intervalId = setInterval(() => {
-					"isUnFinishJob" in iframeWindow && iframeWindow.isUnFinishJob() ? player.paused() && playerButton?.click() : (clearInterval(intervalId), resolve());
-				}, 1e3), pauseBase = player.pause;
-				player.pause = function() {
-					player.currentTime() >= player.duration() && (console.log("视频播放完成"), player.pause = pauseBase, resolve());
-				}, player.on("ended", () => {
-					console.log("视频播放完成1"), player.pause = pauseBase, player.pause(), clearInterval(intervalId), resolve();
-				});
-			}), console.log("任务点完成");
+					if (done) return;
+					const now = Date.now();
+					const current = Number(videoEl && videoEl.playbackRate);
+					let actual = current;
+					if (!Number.isFinite(current) || current <= 0 || Math.abs(current - speed) > 0.05) {
+						actual = applySpeed();
+					}
+					if (!limitNotified && now - lastEnforce > 1500 && Number.isFinite(actual) && actual > 0 && Math.abs(actual - speed) > 0.05) {
+						limitNotified = true;
+						const msg = "视频倍速被播放器限制为 " + actual + "x（设置值 " + speed + "x）";
+						console.warn("[视频] " + msg);
+						this.askStore.log(msg, "error");
+					}
+					if (Number.isFinite(actual) && Math.abs(actual - speed) <= 0.05) lastEnforce = now;
+					let hasChecker = false, unfinished = false;
+					if (typeof iframeWindow.isUnFinishJob === "function") {
+						hasChecker = true;
+						try { unfinished = !!iframeWindow.isUnFinishJob(); } catch (e) { unfinished = false; }
+					}
+					const cur = typeof player.currentTime === "function" ? Number(player.currentTime()) || 0 : 0;
+					const dur = typeof player.duration === "function" ? Number(player.duration()) || 0 : 0;
+					if (dur > 0 && cur >= dur - 0.05 && !endedAt) endedAt = now;
+					if (hasChecker) {
+						if (!unfinished) {
+							if (endedAt && now - endedAt < 2500) return;
+							finish("视频任务点已确认完成");
+							return;
+						}
+						if (endedAt && now - endedAt >= 15000) {
+							console.warn("[视频] 已等待 15 秒但任务点仍未标记完成，继续下一个任务");
+							finish("视频已播放完，任务点状态未更新");
+							return;
+						}
+					} else if (endedAt && now - endedAt >= 2500) {
+						finish("视频播放完成");
+						return;
+					}
+					if (!endedAt && typeof player.paused === "function" && player.paused()) {
+						if (playerButton && typeof playerButton.click === "function") playerButton.click();
+						else if (typeof player.play === "function") player.play();
+					}
+				}, 1000);
+			});
+			console.log("任务点完成");
 		}
 		work(iframeWindow) {
 			return new Promise(async (resolve) => {

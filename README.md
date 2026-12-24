@@ -4,7 +4,7 @@
 >
 > 基于超星学习通满分助手二次开发，题库命中则自动填答，未命中时调用 DeepSeek / OpenAI / Kimi / 智谱GLM / 通义千问补全答案。
 
-![版本](https://img.shields.io/badge/version-3.4.0-blue.svg)
+![版本](https://img.shields.io/badge/version-3.5.0-blue.svg)
 ![油猴脚本](https://img.shields.io/badge/userscript-Tampermonkey-orange.svg)
 ![许可证](https://img.shields.io/badge/license-MIT-green.svg)
 
@@ -250,6 +250,13 @@ flowchart TD
 ---
 
 ## 九、更新日志
+
+**v3.5.0（2026-12-24）**
+
+- 章节配置新增“视频倍速”下拉选项：`1x / 1.5x / 2x / 3x / 4x / 8x`，默认保持 `2x`，修改后自动保存
+- 播放器内置菜单最高只有 2x 时，脚本同时通过 video.js 的 `playbackRate` 与原生 `<video>.playbackRate` 直接设置目标倍速
+- 播放器把倍速重置回 2x/1x 时自动重新设置；若平台强制锁定倍速，日志会提示“视频倍速被播放器限制为 Xx（设置值 Yx）”
+- 视频播完后等待约 2.5 秒并确认任务点状态再切到下一节，降低高倍速下最后进度尚未上报就被跳过的风险
 
 **v3.4.0（2026-12-24）**
 
