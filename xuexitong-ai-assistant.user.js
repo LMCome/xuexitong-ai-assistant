@@ -5,8 +5,8 @@
 // @author       XZS
 // @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
-// @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js
-// @downloadURL   https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js
+// @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js
+// @downloadURL   https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js
 // @match        *://*.chaoxing.com/*
 // @match        *://*.edu.cn/*
 // @match        *://*.nbdlib.cn/*
@@ -4376,14 +4376,14 @@ var isUsableAnswer = function(item, questionData) {
 		}
 	}
 	// ===== 更新检查（打开页面立即探测 + 常驻定时轮询；发现新版一键跳转安装页）=====
-		const UPDATE_CHECK_URL = "https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js";
+		const UPDATE_CHECK_URL = "https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js";
 		var PROBE_SOURCES = [
-			"https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js",
-			"https://ghproxy.net/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js",
+			"https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js",
+			"https://ghproxy.net/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js",
 			"https://fastly.jsdelivr.net/gh/LMCome/xuexitong-ai-assistant@main/xuexitong-ai-assistant.user.js",
 			"https://cdn.jsdelivr.net/gh/LMCome/xuexitong-ai-assistant@main/xuexitong-ai-assistant.user.js",
 			"https://gcore.jsdelivr.net/gh/LMCome/xuexitong-ai-assistant@main/xuexitong-ai-assistant.user.js",
-			"https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js"
+			"https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/refs/heads/main/xuexitong-ai-assistant.user.js"
 		];
 		var UPDATE_POLL_INTERVAL = 10 * 60 * 1000;
 		function compareScriptVersion(a, b) {
