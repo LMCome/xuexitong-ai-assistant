@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通AI助手
 // @namespace    askAuto
-// @version      3.1.0
+// @version      3.2.0
 // @author       XZS
 // @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
@@ -323,9 +323,18 @@
 			});
 		}, 100);
 	});
-	var waitElementLoaded = (iframeWindow, selector) => new Promise((resolve) => {
+	var waitElementLoaded = (iframeWindow, selector, timeoutMs) => new Promise((resolve) => {
+		const startedAt = Date.now();
 		const timer = setInterval(() => {
-			iframeWindow.document.querySelector(selector) && (clearInterval(timer), resolve());
+			if (iframeWindow.document.querySelector(selector)) {
+				clearInterval(timer);
+				resolve(true);
+				return;
+			}
+			if (timeoutMs && Date.now() - startedAt >= timeoutMs) {
+				clearInterval(timer);
+				resolve(false);
+			}
 		}, 100);
 	});
 	var useAskStore = pinia.defineStore({
@@ -1640,7 +1649,10 @@
 			const questionText = cl(extractRichText(titleEl, collector, "题干"));
 			const typeInput = html.querySelector("input[name^=answertype]");
 			const questionTypeId = inferQuestionType(typeInput, extractRichText(titleEl, null, "类型"));
-			let ulEl = html.querySelector("ul");
+			const allUls = Array.from(html.querySelectorAll("ul"));
+			let ulEl = html.querySelector("ul.Zy_ul") || allUls.find(function(u) {
+				return !(titleEl && titleEl.contains && titleEl.contains(u)) && (u.querySelector("li .after") || u.querySelector("input[type=radio],input[type=checkbox]"));
+			}) || html.querySelector("ul");
 			let optionHtml = ulEl ? Array.from(ulEl.querySelectorAll("li .after")) : [];
 			if (!optionHtml.length && ulEl) optionHtml = Array.from(ulEl.querySelectorAll("li"));
 			const optionText = extractOptions(optionHtml, collector);
@@ -3193,6 +3205,45 @@
 
 	var lastAIError = "";
 	var visionTranscriptCache = {};
+	var aiAnswerCacheKey = function(questionData, model, visionModel) {
+		const parts = [
+			String(questionData && questionData.type != null ? questionData.type : ""),
+			String(questionData && questionData.question || "").trim(),
+			(Array.isArray(questionData && questionData.options) ? questionData.options : []).join("\u0001"),
+			(Array.isArray(questionData && questionData.images) ? questionData.images : []).map(function(x) { return x && x.url || ""; }).join("\u0001"),
+			String(model || ""),
+			String(visionModel || "")
+		];
+		const s = parts.join("\u0002");
+		let h1 = 0x811c9dc5, h2 = 0x01000193;
+		for (let i = 0; i < s.length; i++) {
+			const c = s.charCodeAt(i);
+			h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+			h2 = Math.imul(h2 + c * (i + 1), 2246822519) >>> 0;
+		}
+		return "v1:" + s.length + ":" + h1.toString(36) + ":" + h2.toString(36);
+	};
+	var readAnswerCache = function(key) {
+		try {
+			const store = _GM_getValue("xxai:answerCacheV1", null);
+			const entry = store && store[key];
+			if (entry && Date.now() - (entry.t || 0) < 3 * 24 * 3600 * 1000) return entry.a;
+		} catch (e) {}
+		return null;
+	};
+	var writeAnswerCache = function(key, answer) {
+		try {
+			let store = _GM_getValue("xxai:answerCacheV1", null);
+			if (!store || typeof store !== "object") store = {};
+			store[key] = { a: answer, t: Date.now() };
+			const keys = Object.keys(store);
+			if (keys.length > 300) {
+				keys.sort(function(a, b) { return (store[a].t || 0) - (store[b].t || 0); });
+				for (let i = 0; i < keys.length - 250; i++) delete store[keys[i]];
+			}
+			_GM_setValue("xxai:answerCacheV1", store);
+		} catch (e) {}
+	};
 
 	var trimAIBase = function(baseURL) {
 		let s = String(baseURL || "").trim();
@@ -3269,9 +3320,12 @@
 		let body = {
 			model: cfg.model,
 			messages: messages,
-			temperature: options.temperature != null ? options.temperature : 0.2,
+			temperature: options.temperature != null ? options.temperature : 0,
 			max_tokens: options.maxTokens || 1800
 		};
+		if (/dashscope\.aliyuncs\.com/i.test(String((cfg && cfg.baseURL) || "")) && /(qwen3|qwq)/i.test(String((cfg && cfg.model) || ""))) {
+			body.enable_thinking = false;
+		}
 		let lastErr = null;
 		for (let i = 0; i < endpoints.length; i++) {
 			const url = endpoints[i];
@@ -3289,6 +3343,7 @@
 					});
 				} catch (e) {
 					if (!lastErr) lastErr = e;
+					if (/超时/.test(String((e && e.message) || ""))) throw e;
 					break;
 				}
 				const status = res.status || 0;
@@ -3460,6 +3515,22 @@
 		s = s.replace(/^```[a-zA-Z0-9_-]*\s*\n?/, "").replace(/\n?```\s*$/, "").trim();
 		return s;
 	};
+	var normalizeJudgeAnswer = function(text) {
+		let s = normalizeAnswerText(text)
+			.replace(/<[^>]+>/g, "")
+			.replace(/^(?:正确答案|参考答案|答案|答)\s*[：:]\s*/, "")
+			.replace(/[。.!！?？\s]+$/g, "")
+			.trim();
+		if (!s) return "";
+		const head = s.split(/[\n，,；;。：:]/)[0].trim();
+		const compact = head.replace(/\s+/g, "");
+		if (/^(不正确|不对|错误|错|×|✗|false|F|否)$/i.test(compact)) return "错误";
+		if (/^(正确|对|√|✓|true|T|是)$/i.test(compact)) return "正确";
+		if (/^不错$/.test(compact)) return "正确";
+		if (/不正确|不对|错误|错|×|✗|false|^否$|^F$/i.test(compact)) return "错误";
+		if (/正确|对|√|✓|true|^是$|^T$/i.test(compact)) return "正确";
+		return "";
+	};
 	var stripOptionPrefix = function(text) {
 		return String(text == null ? "" : text)
 			.replace(/^\s*[\(（\[【]?\s*[A-Ha-h]\s*[\)）\]】]?\s*[.、．:：]\s*/, "")
@@ -3554,6 +3625,8 @@
 				lastAIError = "未能从页面识别到题目内容";
 				return null;
 			}
+			const cleanQuestionText = questionText.replace(/^【[^】]{1,10}】\s*/, "").replace(/[（(]\s*\d+(?:\.\d+)?\s*分\s*[)）]\s*$/, "").trim() || questionText;
+			const blankCount = (questionText.match(/_{2,}|（\s*）|\(\s*\)/g) || []).length;
 			const mainCfg = {
 				baseURL: config.gptBaseURL || "https://api.deepseek.com/v1",
 				key: rawKey,
@@ -3568,6 +3641,17 @@
 				timeout: mainCfg.timeout
 			} : null;
 			const directVision = !visionCfg && looksLikeVisionModel(mainCfg.model);
+			const cacheKey = aiAnswerCacheKey(questionData, mainCfg.model, visionModel);
+			const cachedAnswer = readAnswerCache(cacheKey);
+			if (cachedAnswer) {
+				console.log("[AI] 命中本地答案缓存，跳过请求");
+				return Array.isArray(cachedAnswer) ? cachedAnswer.slice() : cachedAnswer;
+			}
+			let cacheable = true;
+			const remember = function(ans) {
+				if (cacheable) writeAnswerCache(cacheKey, ans);
+				return ans;
+			};
 
 			// 1) 图片题：用识图模型转成文字；当前模型本身支持视觉时直接把图片带进对话
 			const transcriptLines = [];
@@ -3580,6 +3664,7 @@
 				const label = (img.id || ("图" + (i + 1))) + "（" + (img.where || "题干") + "）";
 				if (!visionCfg && !directVision) {
 					transcriptLines.push(label + "：当前模型不支持识图，图片未识别");
+					cacheable = false;
 					if (!imageNote) imageNote = "检测到图片题，但当前模型（" + mainCfg.model + "）不支持识图，请到设置中填写识图模型（如 qwen-vl-max / glm-4v-flash）";
 					continue;
 				}
@@ -3601,32 +3686,34 @@
 					}
 				} catch (e) {
 					transcriptLines.push(label + "：图片读取失败（" + (e && e.message ? e.message : "未知错误") + "）");
+					cacheable = false;
 				}
 			}
 			if (imageNote) console.warn("[AI] " + imageNote);
 
 			// 2) 组装提示词（含题干、全部选项、图片转写文本）
 			const letters = "ABCDEFGHIJ";
-			let promptText = "题目：" + questionText;
+			let promptText = "题目：" + cleanQuestionText;
 			if (options.length) {
 				promptText += "\n\n选项：";
 				for (let i = 0; i < options.length; i++) {
 					let opt = String(options[i] == null ? "" : options[i]).trim();
-					if (opt.indexOf("\n") !== -1) opt = opt.replace(/\n+/g, " ");
+					if (opt.indexOf("\n") !== -1) opt = opt.replace(/\n/g, "\n    ");
 					if (!/^[A-J][.、．:：\s]/i.test(opt)) opt = (letters[i] || String(i + 1)) + ". " + opt;
 					promptText += "\n" + opt;
 				}
 			}
 			if (transcriptLines.length) promptText += "\n\n【图片内容转写】\n" + transcriptLines.join("\n");
+			if (directImages.length) promptText += "\n\n【图片说明】图片按顺序对应上文 [图1]、[图2]…，请结合图片内容作答。";
 			if (imageNote) promptText += "\n（注意：" + imageNote + "）";
 
 			// 3) 按题型给系统提示词
 			let systemPrompt = "你是一个答题助手。请根据题目给出准确答案，不要多余解释。";
 			if (qType === "0") systemPrompt = "你是一个答题助手。请根据题目和选项选出唯一正确的一项。只输出正确选项的字母（例如 A），不要解释。";
 			else if (qType === "1") systemPrompt = "你是一个答题助手。请根据题目和选项选出所有正确选项。只输出正确选项的字母，按字母顺序连写（例如 ABD），不要解释。";
-			else if (qType === "2") systemPrompt = "你是一个答题助手。请根据题目填写空格。如果有多个空，请按“第一空：答案\\n第二空：答案\\n第三空：答案…”的格式返回，不要多余解释。";
+			else if (qType === "2") systemPrompt = "你是一个答题助手。请根据题目填写空格。" + (blankCount ? "本题共有 " + blankCount + " 个空，请按空数逐空给出答案。" : "如果有多个空，请逐空给出答案。") + "格式为“第一空：答案\\n第二空：答案…”，只给答案，不要多余解释。";
 			else if (qType === "3") systemPrompt = "你是一个答题助手。请根据题目判断正误，只回答“正确”或“错误”，不要解释。";
-			else if (qType === "7") systemPrompt = "你是一个答题助手。请根据题目给出准确的计算过程与最终结果，步骤简洁清晰；如果题目是编程题，只给出完整代码，不要多余解释。";
+			else if (qType === "7") systemPrompt = "你是一个答题助手。请根据题目作答：需要过程时分步简洁写出，并在最后单独一行给出最终答案；只需要结果时只写最终结果；如果是编程题，只给出完整代码，不要解释。";
 			else if (qType === "4" || qType === "5" || qType === "6") systemPrompt = "你是一个答题助手。请根据题目给出简洁准确的答案，不要多余解释；编程题只给出完整代码。";
 
 			const messages = [
@@ -3638,16 +3725,19 @@
 						: promptText
 				}
 			];
+			const maxTokensMap = { "0": 32, "1": 32, "3": 16, "2": 500, "4": 900, "5": 900, "6": 1200, "7": 2200 };
+			const maxTokens = maxTokensMap[qType] || 1200;
 			let answer;
 			try {
-				answer = await callAIChat(mainCfg, messages, { maxTokens: 2000 });
+				answer = await callAIChat(mainCfg, messages, { maxTokens: maxTokens, temperature: 0 });
 			} catch (e) {
 				if (!directImages.length) throw e;
 				console.warn("[AI] 带图请求失败，改为纯文本重试:", e && e.message);
+				cacheable = false;
 				answer = await callAIChat(mainCfg, [
 					{ role: "system", content: systemPrompt },
 					{ role: "user", content: promptText + "\n（注意：图片内容未能识别，请仅根据可见文字作答）" }
-				], { maxTokens: 2000 });
+				], { maxTokens: maxTokens, temperature: 0 });
 			}
 			answer = normalizeAnswerText(answer);
 			if (!answer) throw new Error("模型返回内容为空");
@@ -3660,7 +3750,7 @@
 					if (picked.length) {
 						const selected = picked.map(function(idx) { return options[idx]; });
 						console.log("AI匹配到选项:", selected);
-						return selected;
+						return remember(selected);
 					}
 					lastAIError = "AI 回答未匹配到选项：" + answer.slice(0, 80);
 					console.warn("[AI] " + lastAIError);
@@ -3668,19 +3758,18 @@
 				}
 			}
 			if (qType === "3") {
-				const compact = answer.replace(/\s+/g, "");
-				if (/不正确|不对|错误|错|×|false|否|^F$/i.test(compact)) return "错误";
-				if (/正确|对|√|true|是|^T$/i.test(compact)) return "正确";
+				const judge = normalizeJudgeAnswer(answer);
+				if (judge) return remember(judge);
 				lastAIError = "AI 判断结果无法识别：" + answer.slice(0, 80);
 				console.warn("[AI] " + lastAIError);
 				return null;
 			}
 			if (qType === "2") {
 				const fill = parseFillAnswer(answer);
-				if (fill != null && fill !== "") return fill;
+				if (fill != null && fill !== "") return remember(fill);
 			}
 			answer = answer.replace(/^(?:参考答案|答案|答)[：:]\s*/, "").trim();
-			return answer;
+			return remember(answer);
 		} catch (e) {
 			lastAIError = e && e.message ? e.message : String(e);
 			console.error("[AI] 答题失败:", lastAIError, e);
@@ -3688,12 +3777,26 @@
 		}
 	}
 
-var isUsableAnswer = function(item) {
+var isUsableAnswer = function(item, questionData) {
 			if (!item) return false;
 			const raw = Array.isArray(item.answer) ? item.answer : [item.answer];
-			const list = raw.map(x => String(x == null ? "" : x).trim()).filter(Boolean);
+			const list = raw.map(x => String(x == null ? "" : x).trim()).filter(Boolean)
+				.filter(s => s !== "略" && !/付费题库|暂无答案|未找到|未收录|请购买|请关注|公众号|加群|客服|获取失败/.test(s));
 			if (!list.length) return false;
-			return list.some(s => s !== "略" && !/付费题库|暂无答案|未找到|未收录|请购买|请关注|公众号|加群|客服|获取失败/.test(s));
+			const type = String(questionData && questionData.type != null ? questionData.type : "");
+			const options = Array.isArray(questionData && questionData.options) ? questionData.options : [];
+			if ((type === "0" || type === "1") && options.length) {
+				return list.some(s => {
+					const normS = stripOptionPrefix(s).toLowerCase();
+					const exact = options.some(opt => {
+						const o = String(opt == null ? "" : opt).trim();
+						return s === o || (normS && normS === stripOptionPrefix(o).toLowerCase());
+					});
+					return exact || parseChoiceAnswer(s, options, type === "1").length > 0;
+				});
+			}
+			if (type === "3") return list.some(s => !!normalizeJudgeAnswer(s));
+			return true;
 		};
 
 		var getAnswers = async (questionData, windowz = _unsafeWindow) => {
@@ -3705,7 +3808,7 @@ var isUsableAnswer = function(item) {
 				(config.yztoken || "").trim() ? server.getAnswer2(questionData) : Promise.resolve({ form: "一之题库", answer: "" }),
 				server.getAnswer4(questionData)
 			]);
-			if (!config.gpt || results.some(isUsableAnswer)) {
+			if (!config.gpt || results.some(item => isUsableAnswer(item, questionData))) {
 				results.push({ form: aiForm, answer: [], skipped: true });
 				return results;
 			}
@@ -3751,11 +3854,11 @@ var isUsableAnswer = function(item) {
 		switch (questionData.type) {
 			case "0":
 			case "1":
-				const matchArr = matchAnswer(answer, questionData.options);
+				const matchArr = matchAnswer(answer, questionData.options, questionData.type === "1");
 				matchArr.length > 0 && clearCurrent(html, iframeWindow);
 				for (var i = 0; i < matchArr.length; i++) console.log((0, jquery.default)(html).find("li").eq(matchArr[i]), matchArr[i]), (0, jquery.default)(html).find("ul:eq(0) li :radio,:checkbox,textarea").eq(matchArr[i]).click(), (0, jquery.default)(html).find(".answerBg").eq(matchArr[i]).click(), (0, jquery.default)(html).find("li").eq(matchArr[i]).click();
 				return matchArr.length > 0 && answer;
-			case "3": return clearCurrent(html, iframeWindow), answer instanceof Array && (answer = answer[0]), (0, jquery.default)(html).find("ul:eq(0) li :radio,:checkbox,textarea").each(function() {
+			case "3": return answer instanceof Array && (answer = answer[0]), answer = normalizeJudgeAnswer(answer) || answer, clearCurrent(html, iframeWindow), (0, jquery.default)(html).find("ul:eq(0) li :radio,:checkbox,textarea").each(function() {
 				"true" == (0, jquery.default)(this).val() ? answer.match(/(^|,)(True|true|正确|对|√)(,|$)/) && (0, jquery.default)(this).click() : answer.match(/(^|,)(False|false|错误|错|×)(,|$)/) && (0, jquery.default)(this).click();
 			}), (0, jquery.default)(html).find(".answerBg").each(function() {
 				"true" == (0, jquery.default)(this).find(".num_option").attr("data") ? answer.match(/(^|,)(True|true|正确|对|√)(,|$)/) && (0, jquery.default)(this).click() : answer.match(/(^|,)(False|false|错误|错|×)(,|$)/) && (0, jquery.default)(this).click();
@@ -3765,11 +3868,19 @@ var isUsableAnswer = function(item) {
 			case "4":
 			case "5":
 			case "6":
-			case "7": return (0, jquery.default)(html).find("textarea").length == answer.length && (clearCurrent(html, iframeWindow), (0, jquery.default)(html).find("textarea").each(function(index) {
-				iframeWindow.UE.getEditor((0, jquery.default)(this).attr("name")).ready(function() {
-					this.setContent(sanitizeAnswerText(answer[index].replace(/第[一二三四五六七八九十\d]*空[：:]?/g, "")));
-				});
-			}), answer);
+			case "7": {
+					const areas = (0, jquery.default)(html).find("textarea");
+					let fillAns = Array.isArray(answer) ? answer.slice() : [answer];
+					if (areas.length === 1 && fillAns.length > 1) fillAns = [fillAns.join("；")];
+					if (!areas.length || areas.length !== fillAns.length) return false;
+					clearCurrent(html, iframeWindow);
+					areas.each(function(index) {
+						iframeWindow.UE.getEditor((0, jquery.default)(this).attr("name")).ready(function() {
+							this.setContent(sanitizeAnswerText(String(fillAns[index] == null ? "" : fillAns[index]).replace(/第[一二三四五六七八九十\d]*空[：:]?/g, "")));
+						});
+					});
+					return fillAns;
+				}
 			default: return false;
 		}
 	};
@@ -3778,32 +3889,37 @@ var isUsableAnswer = function(item) {
 		s = s.replace(/^[\(（\[【]?\s*[A-Ha-h]\s*[\)）\]】]?\s*[.、．:：]\s*/, "");
 		return s.toLowerCase();
 	};
-	var matchAnswer = (answer, options) => {
+	var matchAnswer = (answer, options, isMulti) => {
 		answer = ((answer2) => {
-			if (answer2 instanceof Array) {
+			if (Array.isArray(answer2)) {
 				answer2 = answer2.filter(function(item) { return null !== item; });
 				for (let i2 = 0; i2 < answer2.length; i2++) answer2[i2] = removeHtml(answer2[i2]);
-			} else "string" == typeof answer2 && (answer2 = cl(answer2));
+			} else if ("string" == typeof answer2) {
+				answer2 = [cl(answer2)];
+			} else {
+				answer2 = [];
+			}
 			return answer2;
 		})(answer);
 		const matchArr = [];
 		const add = function(j) { if (j >= 0 && j < options.length && matchArr.indexOf(j) === -1) matchArr.push(j); };
 		for (let i = 0; i < answer.length; i++) {
-			const raw = String(answer[i] == null ? "" : answer[i]);
+			const raw = String(answer[i] == null ? "" : answer[i]).trim();
+			if (!raw) continue;
 			const norm = normalizeForMatch(raw);
+			let matched = false;
 			for (let j = 0; j < options.length; j++) {
 				const opt = String(options[j] == null ? "" : options[j]);
-				if (raw === opt || (norm && norm === normalizeForMatch(opt))) add(j);
+				if (raw === opt || (norm && norm === normalizeForMatch(opt))) { add(j); matched = true; }
 			}
-			// 题库/AI 返回纯字母（如 "A"、"ABD"）时按字母下标匹配
-			if (!matchArr.length && /^[A-Ha-h]{1,8}$/.test(raw.trim())) {
-				const letters = raw.trim().toUpperCase().split("");
-				for (let k = 0; k < letters.length; k++) add(letters[k].charCodeAt(0) - 65);
+			// 支持 "A"、"ABD"、"A、C"、"答案：B" 等写法，也支持直接给出选项文本
+			if (!matched) {
+				const picked = parseChoiceAnswer(raw, options, !!isMulti);
+				for (let k = 0; k < picked.length; k++) add(picked[k]);
 			}
 		}
 		return matchArr;
 	};
-
 	var clearCurrent = (item, iframeWindow) => {
 		(0, jquery.default)(item).find(".answerBg, .textDIV, .eidtDiv").each(function() {
 			((0, jquery.default)(this).find(".check_answer").length || (0, jquery.default)(this).find(".check_answer_dx").length) && (0, jquery.default)(this).click();
@@ -3864,8 +3980,13 @@ var isUsableAnswer = function(item) {
 		work(iframeWindow) {
 			return new Promise(async (resolve) => {
 				decode(iframeWindow);
+				await waitElementLoaded(iframeWindow, ".TiMu", 8000);
 				const Timu = iframeWindow.document.querySelectorAll(".TiMu");
-				if (!Timu) return void resolve();
+				if (!Timu.length) {
+					this.askStore.log("未找到章节测验题目", "error");
+					resolve();
+					return;
+				}
 				let ques = [], succ = 0;
 				for (let i = 0; i < Timu.length; i++) {
 					let data = getQuestion("1", Timu[i]);
@@ -3873,22 +3994,44 @@ var isUsableAnswer = function(item) {
 				}
 				this.askStore.reset(), this.askStore.count = ques.length, this.askStore.task.name = "章节测验";
 				for (let i = 0; i < ques.length; i++) {
-					this.defaultConfig = getConfig(); await sleep(this.defaultConfig.answerInterval), this.askStore.insert(ques[i]), this.askStore.task.work.inx = i;
+					this.defaultConfig = getConfig();
+					await sleep(this.defaultConfig.answerInterval);
+					this.askStore.insert(ques[i]), this.askStore.task.work.inx = i;
 					let data = await getAnswers(ques[i], iframeWindow);
 					this.askStore.get(i).allAnswer = data;
 					let tmp = fillAnswer(data, ques[i], Timu[i], iframeWindow);
-					tmp ? (this.askStore.get(i).status = "primary", this.askStore.get(i).answer = tmp, succ++) : (this.askStore.get(i).status = "danger", this.askStore.get(i).answer = "暂无答案"), this.askStore.get(i).dom = Timu[i];
+					tmp ? (this.askStore.get(i).status = "primary", this.askStore.get(i).answer = tmp, succ++) : (this.askStore.get(i).status = "danger", this.askStore.get(i).answer = "暂无答案");
+					this.askStore.get(i).dom = Timu[i];
 				}
-				this.defaultConfig.autoSubmit ? (succ / ques.length < this.defaultConfig.minAccuracy ? (this.askStore.log("章节测验正确率不足，暂存", "error"), iframeWindow.alert = function(e) {
-					console.log("alert 方法被阻止", e);
-				}, iframeWindow.noSubmit()) : (iframeWindow.btnBlueSubmit(), await sleep(3), iframeWindow.submitCheckTimes(), this.askStore.log("章节测验已完成", "success")), this.askStore.task.status = `章节测验已完成，等待切换,正确率:${succ}/${ques.length}`, resolve()) : (this.askStore.log("已完成答题，未开启自动提交，等待手动提交中", "success"), this.askStore.task.status = `正在等待手动提交,正确率:${succ}/${ques.length}`);
+				if (this.defaultConfig.autoSubmit) {
+					if (succ / ques.length < this.defaultConfig.minAccuracy) {
+						this.askStore.log("章节测验正确率不足，暂存", "error");
+						iframeWindow.alert = function(e) { console.log("alert 方法被阻止", e); };
+						iframeWindow.noSubmit();
+					} else {
+						iframeWindow.btnBlueSubmit();
+						await sleep(3);
+						iframeWindow.submitCheckTimes();
+						this.askStore.log("章节测验已完成", "success");
+					}
+					this.askStore.task.status = `章节测验已完成，等待切换,正确率:${succ}/${ques.length}`;
+					resolve();
+				} else {
+					this.askStore.log("已完成答题，未开启自动提交，等待手动提交中", "success");
+					this.askStore.task.status = `正在等待手动提交,正确率:${succ}/${ques.length}`;
+				}
 			});
 		}
 		homework() {
 			return new Promise(async (resolve) => {
 				try { decode(_unsafeWindow); } catch (e) { console.warn("字体解码失败", e); }
+				await waitElementLoaded(_unsafeWindow, ".questionLi", 8000);
 				const Timu = _unsafeWindow.document.querySelectorAll(".questionLi");
-				if (!Timu) return void resolve();
+				if (!Timu.length) {
+					this.askStore.log("未找到作业题目", "error");
+					resolve();
+					return;
+				}
 				let ques = [];
 				for (let i = 0; i < Timu.length; i++) {
 					let data = getQuestion("2", Timu[i]);
@@ -3896,28 +4039,41 @@ var isUsableAnswer = function(item) {
 				}
 				this.askStore.reset(), this.askStore.count = ques.length, this.askStore.task.name = "作业";
 				for (let i = 0; i < ques.length; i++) {
-					this.defaultConfig = getConfig(); await sleep(this.defaultConfig.answerInterval), this.askStore.insert(ques[i]), this.askStore.task.work.inx = i;
+					this.defaultConfig = getConfig();
+					await sleep(this.defaultConfig.answerInterval);
+					this.askStore.insert(ques[i]), this.askStore.task.work.inx = i;
 					let data = await getAnswers(ques[i]);
 					this.askStore.get(i).allAnswer = data;
 					let tmp = fillAnswer(data, ques[i], Timu[i], _unsafeWindow);
-					tmp ? (this.askStore.get(i).status = "primary", this.askStore.get(i).answer = tmp) : (this.askStore.get(i).status = "danger", this.askStore.get(i).answer = "暂无答案"), this.askStore.get(i).dom = Timu[i];
+					tmp ? (this.askStore.get(i).status = "primary", this.askStore.get(i).answer = tmp) : (this.askStore.get(i).status = "danger", this.askStore.get(i).answer = "暂无答案");
+					this.askStore.get(i).dom = Timu[i];
 				}
+				resolve();
 			});
 		}
 		exam() {
 			return new Promise(async (resolve) => {
 				try { decode(_unsafeWindow); } catch (e) { console.warn("字体解码失败", e); }
+				await waitElementLoaded(_unsafeWindow, ".mark_name", 8000);
 				this.askStore.reset(), this.askStore.count = 1, this.askStore.task.name = "考试";
 				let data = getQuestion("3", _unsafeWindow.document.body);
 				this.askStore.insert(data), this.askStore.task.work.inx = 0;
 				let data1 = await getAnswers(data);
 				this.askStore.get(0).allAnswer = data1;
 				let tmp = fillAnswer(data1, data, document.getElementsByClassName("mark_table")[0], _unsafeWindow);
-				if (tmp ? (this.askStore.get(0).status = "primary", this.askStore.get(0).answer = tmp) : (this.askStore.get(0).status = "danger", this.askStore.get(0).answer = "暂无答案"), this.defaultConfig.autoExam) {
+				tmp ? (this.askStore.get(0).status = "primary", this.askStore.get(0).answer = tmp) : (this.askStore.get(0).status = "danger", this.askStore.get(0).answer = "暂无答案");
+				if (this.defaultConfig.autoExam) {
 					await sleep(this.defaultConfig.answerInterval);
 					const nextButton = (0, jquery.default)(".nextDiv .jb_btn:contains(\"下一题\")");
-					nextButton ? nextButton.click() : (this.askStore.log("已完成答题，请自行检查答案填写后自行提交", "success"), this.askStore.task.status = "已完成答题，请自行检查答案填写后自行提交");
-				} else this.askStore.task.status = "未开启自动切换，等待手动切换";
+					if (nextButton.length) nextButton.click();
+					else {
+						this.askStore.log("已完成答题，请自行检查答案填写后自行提交", "success");
+						this.askStore.task.status = "已完成答题，请自行检查答案填写后自行提交";
+					}
+				} else {
+					this.askStore.task.status = "未开启自动切换，等待手动切换";
+				}
+				resolve();
 			});
 		}
 		pdf(iframeWindow) {
