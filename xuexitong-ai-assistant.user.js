@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通AI助手
 // @namespace    askAuto
-// @version      3.2.0
+// @version      3.3.0
 // @author       XZS
 // @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
@@ -3221,11 +3221,11 @@
 			h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
 			h2 = Math.imul(h2 + c * (i + 1), 2246822519) >>> 0;
 		}
-		return "v1:" + s.length + ":" + h1.toString(36) + ":" + h2.toString(36);
+		return "v2:" + s.length + ":" + h1.toString(36) + ":" + h2.toString(36);
 	};
 	var readAnswerCache = function(key) {
 		try {
-			const store = _GM_getValue("xxai:answerCacheV1", null);
+			const store = _GM_getValue("xxai:answerCacheV2", null);
 			const entry = store && store[key];
 			if (entry && Date.now() - (entry.t || 0) < 3 * 24 * 3600 * 1000) return entry.a;
 		} catch (e) {}
@@ -3233,7 +3233,7 @@
 	};
 	var writeAnswerCache = function(key, answer) {
 		try {
-			let store = _GM_getValue("xxai:answerCacheV1", null);
+			let store = _GM_getValue("xxai:answerCacheV2", null);
 			if (!store || typeof store !== "object") store = {};
 			store[key] = { a: answer, t: Date.now() };
 			const keys = Object.keys(store);
@@ -3241,7 +3241,7 @@
 				keys.sort(function(a, b) { return (store[a].t || 0) - (store[b].t || 0); });
 				for (let i = 0; i < keys.length - 250; i++) delete store[keys[i]];
 			}
-			_GM_setValue("xxai:answerCacheV1", store);
+			_GM_setValue("xxai:answerCacheV2", store);
 		} catch (e) {}
 	};
 
@@ -3310,6 +3310,7 @@
 		content = content.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^[\s\S]*?<\/think>/i, "").trim();
 		return content;
 	};
+	var thinkingModelPattern = /(qwen3|qwq|deepseek-v4(?:\.1)?|deepseek-r1|glm-4\.[5-9]|kimi-k2\.[5-9]|minimax-m[34])/i;
 	var callAIChat = async function(cfg, messages, options) {
 		options = options || {};
 		const endpoints = getAIChatEndpoints(cfg && cfg.baseURL);
@@ -3317,16 +3318,22 @@
 		const key = String((cfg && cfg.key) || "").trim();
 		if (!key) throw new Error("未填写 API Key");
 		const timeout = Math.max(5, Number(cfg.timeout) || 60) * 1000;
+		const modelName = String((cfg && cfg.model) || "");
 		let body = {
 			model: cfg.model,
 			messages: messages,
 			temperature: options.temperature != null ? options.temperature : 0,
 			max_tokens: options.maxTokens || 1800
 		};
-		if (/dashscope\.aliyuncs\.com/i.test(String((cfg && cfg.baseURL) || "")) && /(qwen3|qwq)/i.test(String((cfg && cfg.model) || ""))) {
+		// 百炼/硅基等平台的混合思考模型（Qwen3、DeepSeek-V4.1 等）默认开启思考，
+		// 答题这种短输出任务主动关掉思考，避免输出预算被思维链吃光。不支持该参数的平台在 400 时自动去掉。
+		if (options.enableThinking !== true && thinkingModelPattern.test(modelName)) {
 			body.enable_thinking = false;
 		}
 		let lastErr = null;
+		let thinkingRemoved = false;
+		let thinkingSet = false;
+		let emptyRetry = 0;
 		for (let i = 0; i < endpoints.length; i++) {
 			const url = endpoints[i];
 			let tries = 0;
@@ -3356,7 +3363,19 @@
 					}
 					const content = extractAIContent(data);
 					if (!content) {
-						const finish = data && data.choices && data.choices[0] && data.choices[0].finish_reason;
+						const choice = data && data.choices && data.choices[0];
+						const finish = choice && choice.finish_reason;
+						const hasReasoning = !!(choice && choice.message && choice.message.reasoning_content);
+						// 如果输出预算被思考过程或长回答用尽，放宽一次 max_tokens 再试，不要直接判失败。
+						if (tries < 3 && emptyRetry < 1 && (finish === "length" || hasReasoning)) {
+							emptyRetry++;
+							body = Object.assign({}, body, {
+								max_tokens: Math.max(4096, Number(body.max_tokens) || 0),
+								enable_thinking: false
+							});
+							if (body.reasoning_effort) body.reasoning_effort = "low";
+							continue;
+						}
 						throw new Error("模型返回内容为空" + (finish ? "（finish_reason=" + finish + "）" : "") + "，可尝试关闭思考模式或更换模型");
 					}
 					return content;
@@ -3372,9 +3391,17 @@
 				if (status === 400) {
 					const lower = detail.toLowerCase();
 					let changed = false;
-					if (/enable_thinking/.test(lower) && body.enable_thinking !== false) {
-						body = Object.assign({}, body, { enable_thinking: false });
-						changed = true;
+					if (/enable_thinking/.test(lower)) {
+						if ("enable_thinking" in body && !thinkingRemoved) {
+							body = Object.assign({}, body);
+							delete body.enable_thinking;
+							thinkingRemoved = true;
+							changed = true;
+						} else if (!("enable_thinking" in body) && !thinkingSet) {
+							body = Object.assign({}, body, { enable_thinking: false });
+							thinkingSet = true;
+							changed = true;
+						}
 					}
 					if (/temperature/.test(lower) && /(unsupported|not support|does not support|invalid|must be|only|deprecated)/.test(lower)) {
 						if ("temperature" in body) { body = Object.assign({}, body); delete body.temperature; changed = true; }
@@ -3435,7 +3462,7 @@
 		throw lastErr || new Error("获取模型列表失败");
 	};
 	var looksLikeVisionModel = function(name) {
-		return /(vl|vision|gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|glm-4v|glm-4\.\dv|gemini|claude|internvl|llava|pixtral|omni|qvq)/i.test(String(name || ""));
+		return /(vl|vision|gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|glm-4v|glm-4\.\dv|gemini|claude|internvl|llava|pixtral|omni|qvq|deepseek-v4\.1|deepseek-v4-1-flash)/i.test(String(name || ""));
 	};
 	var gmFetchBinary = function(url, timeout) {
 		return new Promise(function(resolve, reject) {
@@ -3725,9 +3752,9 @@
 						: promptText
 				}
 			];
-			const maxTokensMap = { "0": 32, "1": 32, "3": 16, "2": 500, "4": 900, "5": 900, "6": 1200, "7": 2200 };
-			const mightReason = /(reason|thinking|qwq|qwen3|o1|o3|o4|gpt-5|r1)/i.test(String(mainCfg.model || ""));
-			const maxTokens = (mightReason && (qType === "0" || qType === "1" || qType === "3")) ? 1200 : (maxTokensMap[qType] || 1200);
+			const maxTokensMap = { "0": 256, "1": 256, "3": 64, "2": 512, "4": 900, "5": 900, "6": 1200, "7": 2200 };
+			const mightReason = /(reason|thinking|qwq|qwen3|o1|o3|o4|gpt-5|r1|deepseek-v4)/i.test(String(mainCfg.model || ""));
+			const maxTokens = (mightReason && (qType === "0" || qType === "1" || qType === "3")) ? 1024 : (maxTokensMap[qType] || 1200);
 			let answer;
 			try {
 				answer = await callAIChat(mainCfg, messages, { maxTokens: maxTokens, temperature: 0 });
@@ -3800,16 +3827,92 @@ var isUsableAnswer = function(item, questionData) {
 			return true;
 		};
 
+		var isObjectiveQuestionType = function(questionData) {
+			const t = String(questionData && questionData.type != null ? questionData.type : "");
+			return t === "0" || t === "1" || t === "3";
+		};
+		var getCleanAnswerList = function(item) {
+			const raw = item && Array.isArray(item.answer) ? item.answer : [item && item.answer];
+			return raw.map(x => String(x == null ? "" : x).trim()).filter(Boolean)
+				.filter(s => s !== "略" && !/付费题库|暂无答案|未找到|未收录|请购买|请关注|公众号|加群|客服|获取失败/.test(s));
+		};
+		var isLetterOnlyAnswer = function(item) {
+			const list = getCleanAnswerList(item);
+			if (!list.length) return false;
+			return list.every(s => /^[A-Ha-h]{1,8}$/.test(String(s).replace(/[\s,，、;；/&+]/g, "")));
+		};
+		var objectiveSignature = function(item, questionData) {
+			if (!isUsableAnswer(item, questionData)) return "";
+			const list = getCleanAnswerList(item);
+			if (!list.length) return "";
+			const type = String(questionData.type);
+			if (type === "0" || type === "1") {
+				const idx = matchAnswer(list, questionData.options || [], type === "1");
+				if (!idx.length) return "";
+				idx.sort(function(a, b) { return a - b; });
+				return "choice:" + idx.join(",");
+			}
+			if (type === "3") {
+				for (let i = 0; i < list.length; i++) {
+					const j = normalizeJudgeAnswer(list[i]);
+					if (j) return "judge:" + j;
+				}
+			}
+			return "";
+		};
+		var chooseObjectiveOrder = function(results, questionData) {
+			const aiIndex = results.findIndex(r => r && r.isAI);
+			const ai = aiIndex >= 0 ? results[aiIndex] : null;
+			const others = results.filter((r, i) => i !== aiIndex);
+			const aiSig = ai ? objectiveSignature(ai, questionData) : "";
+			const bankSigs = others.map(r => (r && r.form ? r.form : "?") + "=" + (objectiveSignature(r, questionData) || (isUsableAnswer(r, questionData) ? "无法归一化" : "空")));
+			console.log("[决策] 题型 " + questionData.type + " | AI=" + (aiSig || (ai && ai.error ? "失败(" + ai.error + ")" : "未调用")) + " | " + bankSigs.join(" "));
+			// 选择题/判断题：AI 可用时以 AI 为主，题库只做失败兜底，避免题库纯字母答案被选项顺序带偏。
+			if (aiSig) return [ai].concat(others);
+			const strong = [], weak = [], rest = [];
+			others.forEach(function(r) {
+				const usable = isUsableAnswer(r, questionData);
+				const sig = usable ? objectiveSignature(r, questionData) : "";
+				if (usable && sig) {
+					if (String(questionData.type) !== "3" && isLetterOnlyAnswer(r)) weak.push(r);
+					else strong.push(r);
+				} else {
+					rest.push(r);
+				}
+			});
+			return strong.concat(weak, rest);
+		};
 		var getAnswers = async (questionData, windowz = _unsafeWindow) => {
 			const server = new ServerApi(windowz);
 			const config = getConfig();
 			const aiForm = config.gptService || "AI";
-			const results = await Promise.all([
+			const objective = isObjectiveQuestionType(questionData);
+			const aiAvailable = !!(config.gpt && String(config.gptKey || "").trim());
+			const bankPromises = [
 				server.getAnswer(questionData),
 				(config.yztoken || "").trim() ? server.getAnswer2(questionData) : Promise.resolve({ form: "一之题库", answer: "" }),
 				server.getAnswer4(questionData)
-			]);
-			if (!config.gpt || results.some(item => isUsableAnswer(item, questionData))) {
+			];
+			if (objective) {
+				let aiPromise = null;
+				if (aiAvailable) {
+					aiPromise = (async function() {
+						try {
+							const answer = await getAnswerAI(questionData);
+							if (answer) return { form: aiForm, answer: Array.isArray(answer) ? answer : [answer], isAI: true };
+							return { form: aiForm, answer: [], error: lastAIError || "", isAI: true };
+						} catch (err) {
+							return { form: aiForm, answer: [], error: String(err), isAI: true };
+						}
+					})();
+				}
+				const results = await Promise.all(bankPromises);
+				if (aiPromise) results.push(await aiPromise);
+				else results.push({ form: aiForm, answer: [], skipped: true, isAI: true });
+				return chooseObjectiveOrder(results, questionData);
+			}
+			const results = await Promise.all(bankPromises);
+			if (!aiAvailable || results.some(item => isUsableAnswer(item, questionData))) {
 				results.push({ form: aiForm, answer: [], skipped: true });
 				return results;
 			}

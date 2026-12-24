@@ -4,7 +4,7 @@
 >
 > 基于超星学习通满分助手二次开发，题库命中则自动填答，未命中时调用 DeepSeek / OpenAI / Kimi / 智谱GLM / 通义千问补全答案。
 
-![版本](https://img.shields.io/badge/version-3.0.0-blue.svg)
+![版本](https://img.shields.io/badge/version-3.3.0-blue.svg)
 ![油猴脚本](https://img.shields.io/badge/userscript-Tampermonkey-orange.svg)
 ![许可证](https://img.shields.io/badge/license-MIT-green.svg)
 
@@ -250,6 +250,13 @@ flowchart TD
 ---
 
 ## 九、更新日志
+
+**v3.3.0（2026-12-24）**
+
+- 选择题与判断题改为 AI 优先作答，题库只做兜底；避免题库纯字母答案按错误选项顺序被直接点击，修复“每题都填了但正确率低”
+- 百炼 DeepSeek-V4.1-Flash 等混合思考模型自动关闭思考（`enable_thinking: false`），并识别其原生多模态识图能力
+- 思考模型空返回或 `finish_reason=length` 时自动放宽 `max_tokens` 重试一次；修复 v3.2.0 对 DeepSeek-V4.1 选择题只给 32 tokens 的截断问题
+- 答案缓存升级到 V2，避免旧版本错误结果复用
 
 **v3.0.0（2026-10-29）**
 
