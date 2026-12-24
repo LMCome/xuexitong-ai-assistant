@@ -3726,7 +3726,8 @@
 				}
 			];
 			const maxTokensMap = { "0": 32, "1": 32, "3": 16, "2": 500, "4": 900, "5": 900, "6": 1200, "7": 2200 };
-			const maxTokens = maxTokensMap[qType] || 1200;
+			const mightReason = /(reason|thinking|qwq|qwen3|o1|o3|o4|gpt-5|r1)/i.test(String(mainCfg.model || ""));
+			const maxTokens = (mightReason && (qType === "0" || qType === "1" || qType === "3")) ? 1200 : (maxTokensMap[qType] || 1200);
 			let answer;
 			try {
 				answer = await callAIChat(mainCfg, messages, { maxTokens: maxTokens, temperature: 0 });
