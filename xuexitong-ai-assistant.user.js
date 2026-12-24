@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通AI助手
 // @namespace    askAuto
-// @version      3.3.0
+// @version      3.4.0
 // @author       XZS
 // @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
@@ -3221,11 +3221,11 @@
 			h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
 			h2 = Math.imul(h2 + c * (i + 1), 2246822519) >>> 0;
 		}
-		return "v2:" + s.length + ":" + h1.toString(36) + ":" + h2.toString(36);
+		return "v3:" + s.length + ":" + h1.toString(36) + ":" + h2.toString(36);
 	};
 	var readAnswerCache = function(key) {
 		try {
-			const store = _GM_getValue("xxai:answerCacheV2", null);
+			const store = _GM_getValue("xxai:answerCacheV3", null);
 			const entry = store && store[key];
 			if (entry && Date.now() - (entry.t || 0) < 3 * 24 * 3600 * 1000) return entry.a;
 		} catch (e) {}
@@ -3233,7 +3233,7 @@
 	};
 	var writeAnswerCache = function(key, answer) {
 		try {
-			let store = _GM_getValue("xxai:answerCacheV2", null);
+			let store = _GM_getValue("xxai:answerCacheV3", null);
 			if (!store || typeof store !== "object") store = {};
 			store[key] = { a: answer, t: Date.now() };
 			const keys = Object.keys(store);
@@ -3241,7 +3241,7 @@
 				keys.sort(function(a, b) { return (store[a].t || 0) - (store[b].t || 0); });
 				for (let i = 0; i < keys.length - 250; i++) delete store[keys[i]];
 			}
-			_GM_setValue("xxai:answerCacheV2", store);
+			_GM_setValue("xxai:answerCacheV3", store);
 		} catch (e) {}
 	};
 
@@ -3310,7 +3310,6 @@
 		content = content.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^[\s\S]*?<\/think>/i, "").trim();
 		return content;
 	};
-	var thinkingModelPattern = /(qwen3|qwq|deepseek-v4(?:\.1)?|deepseek-r1|glm-4\.[5-9]|kimi-k2\.[5-9]|minimax-m[34])/i;
 	var callAIChat = async function(cfg, messages, options) {
 		options = options || {};
 		const endpoints = getAIChatEndpoints(cfg && cfg.baseURL);
@@ -3318,26 +3317,29 @@
 		const key = String((cfg && cfg.key) || "").trim();
 		if (!key) throw new Error("未填写 API Key");
 		const timeout = Math.max(5, Number(cfg.timeout) || 60) * 1000;
-		const modelName = String((cfg && cfg.model) || "");
 		let body = {
 			model: cfg.model,
 			messages: messages,
 			temperature: options.temperature != null ? options.temperature : 0,
-			max_tokens: options.maxTokens || 1800
+			max_tokens: options.maxTokens || 4096
 		};
-		// 百炼/硅基等平台的混合思考模型（Qwen3、DeepSeek-V4.1 等）默认开启思考，
-		// 答题这种短输出任务主动关掉思考，避免输出预算被思维链吃光。不支持该参数的平台在 400 时自动去掉。
-		if (options.enableThinking !== true && thinkingModelPattern.test(modelName)) {
-			body.enable_thinking = false;
+		// 默认所有模型走最高深度思考：同时带上标准 reasoning_effort 与百炼/国产网关常用的 enable_thinking。
+		// 不针对单一厂商写死；遇到不支持这些字段的接口，400 时会自动逐个去掉后重试。
+		if (options.thinking !== false) {
+			body.enable_thinking = true;
+			body.reasoning_effort = options.reasoningEffort || "high";
 		}
 		let lastErr = null;
-		let thinkingRemoved = false;
-		let thinkingSet = false;
+		let enableThinkingDropped = false;
+		let reasoningEffortDropped = false;
+		let genericParamFallback = 0;
+		let temperatureDropped = false;
+		let maxTokensConverted = false;
 		let emptyRetry = 0;
 		for (let i = 0; i < endpoints.length; i++) {
 			const url = endpoints[i];
 			let tries = 0;
-			while (tries < 3) {
+			while (tries < 5) {
 				tries++;
 				let res;
 				try {
@@ -3362,21 +3364,21 @@
 						throw new Error("接口返回错误：" + em);
 					}
 					const content = extractAIContent(data);
+					const choice = data && data.choices && data.choices[0];
+					const finish = choice && choice.finish_reason;
+					const hasReasoning = !!(choice && choice.message && choice.message.reasoning_content);
+					// 高思考模式输出较长，预算用尽时保持思考开启、直接加大 max_tokens 重试一次，绝不自动降成非思考。
+					if (tries < 5 && emptyRetry < 1 && (finish === "length" || (!content && hasReasoning))) {
+						emptyRetry++;
+						const cur = Number(body.max_tokens || body.max_completion_tokens || 0);
+						const bigger = Math.min(32768, Math.max(8192, cur * 2));
+						body = Object.assign({}, body);
+						if ("max_tokens" in body) body.max_tokens = bigger;
+						else body.max_completion_tokens = bigger;
+						continue;
+					}
 					if (!content) {
-						const choice = data && data.choices && data.choices[0];
-						const finish = choice && choice.finish_reason;
-						const hasReasoning = !!(choice && choice.message && choice.message.reasoning_content);
-						// 如果输出预算被思考过程或长回答用尽，放宽一次 max_tokens 再试，不要直接判失败。
-						if (tries < 3 && emptyRetry < 1 && (finish === "length" || hasReasoning)) {
-							emptyRetry++;
-							body = Object.assign({}, body, {
-								max_tokens: Math.max(4096, Number(body.max_tokens) || 0),
-								enable_thinking: false
-							});
-							if (body.reasoning_effort) body.reasoning_effort = "low";
-							continue;
-						}
-						throw new Error("模型返回内容为空" + (finish ? "（finish_reason=" + finish + "）" : "") + "，可尝试关闭思考模式或更换模型");
+						throw new Error("模型返回内容为空" + (finish ? "（finish_reason=" + finish + "）" : "") + "，已尝试加大输出预算，请检查接口是否支持当前思考参数或更换模型");
 					}
 					return content;
 				}
@@ -3391,23 +3393,61 @@
 				if (status === 400) {
 					const lower = detail.toLowerCase();
 					let changed = false;
-					if (/enable_thinking/.test(lower)) {
-						if ("enable_thinking" in body && !thinkingRemoved) {
+					const mentionsET = /enable_thinking/.test(lower);
+					const mentionsRE = /reasoning[_\s-]?effort|reasoning effort/i.test(lower);
+					// 有些平台声明这两个字段互斥：只去掉 enable_thinking，保留标准 reasoning_effort:"high"。
+					if (mentionsET && mentionsRE) {
+						body = Object.assign({}, body);
+						if ("enable_thinking" in body) {
+							delete body.enable_thinking;
+							enableThinkingDropped = true;
+							changed = true;
+						} else if ("reasoning_effort" in body) {
+							delete body.reasoning_effort;
+							reasoningEffortDropped = true;
+							changed = true;
+						}
+					} else {
+						if (mentionsET && "enable_thinking" in body && !enableThinkingDropped) {
 							body = Object.assign({}, body);
 							delete body.enable_thinking;
-							thinkingRemoved = true;
+							enableThinkingDropped = true;
 							changed = true;
-						} else if (!("enable_thinking" in body) && !thinkingSet) {
-							body = Object.assign({}, body, { enable_thinking: false });
-							thinkingSet = true;
+						}
+						if (mentionsRE && "reasoning_effort" in body && !reasoningEffortDropped) {
+							body = Object.assign({}, body);
+							delete body.reasoning_effort;
+							reasoningEffortDropped = true;
 							changed = true;
 						}
 					}
-					if (/temperature/.test(lower) && /(unsupported|not support|does not support|invalid|must be|only|deprecated)/.test(lower)) {
-						if ("temperature" in body) { body = Object.assign({}, body); delete body.temperature; changed = true; }
+					if (!temperatureDropped && /temperature/.test(lower) && /(unsupported|not support|does not support|invalid|must be|only|deprecated)/.test(lower)) {
+						if ("temperature" in body) { body = Object.assign({}, body); delete body.temperature; temperatureDropped = true; changed = true; }
 					}
-					if (/max_tokens/.test(lower) && /(unsupported|not support|does not support|max_completion_tokens|invalid)/.test(lower)) {
-						if ("max_tokens" in body) { body = Object.assign({}, body); body.max_completion_tokens = body.max_tokens; delete body.max_tokens; changed = true; }
+					if (!maxTokensConverted && /max_tokens/.test(lower) && /max_completion_tokens/.test(lower) && /(unsupported|not support|does not support|invalid|use|instead)/.test(lower)) {
+						if ("max_tokens" in body) { body = Object.assign({}, body); body.max_completion_tokens = body.max_tokens; delete body.max_tokens; maxTokensConverted = true; changed = true; }
+					} else if (/max_tokens|max_completion_tokens/.test(lower) && /(too large|exceed|maximum|limit|at most|<=|不能超过|超出|过大|must be)/.test(lower)) {
+						const tk = "max_tokens" in body ? "max_tokens" : ("max_completion_tokens" in body ? "max_completion_tokens" : "");
+						const cur = tk ? Number(body[tk]) || 0 : 0;
+						if (tk && cur > 512) {
+							body = Object.assign({}, body);
+							body[tk] = Math.max(512, Math.floor(cur / 2));
+							changed = true;
+						}
+					}
+					// 网关只回笼统 400、不指出字段名时：依次去掉非标准字段，尽量保留 reasoning_effort 继续高思考。
+					if (!changed && genericParamFallback < 2 && (("enable_thinking" in body) || ("reasoning_effort" in body)) &&
+						/(unsupported|unknown|unrecognized|unexpected|invalid|extra|bad request|parameter|参数|字段|不支持|多余|无效)/i.test(lower)) {
+						body = Object.assign({}, body);
+						if ("enable_thinking" in body && !enableThinkingDropped) {
+							delete body.enable_thinking;
+							enableThinkingDropped = true;
+						} else if ("reasoning_effort" in body && !reasoningEffortDropped) {
+							delete body.reasoning_effort;
+							reasoningEffortDropped = true;
+						}
+						genericParamFallback++;
+						changed = true;
 					}
 					if (changed) continue;
 				}
@@ -3733,6 +3773,14 @@
 			if (transcriptLines.length) promptText += "\n\n【图片内容转写】\n" + transcriptLines.join("\n");
 			if (directImages.length) promptText += "\n\n【图片说明】图片按顺序对应上文 [图1]、[图2]…，请结合图片内容作答。";
 			if (imageNote) promptText += "\n（注意：" + imageNote + "）";
+			// 输出格式同时写进 user 消息，避免部分模型只在 system 消息里看到格式时输出漂移。
+			if (qType === "0") promptText += "\n\n答题要求：请认真判断后，只输出一个正确选项的字母（例如 A），不要解释。";
+			else if (qType === "1") promptText += "\n\n答题要求：请认真判断后，只输出所有正确选项的字母，按字母顺序连写（例如 ABD），不要解释。";
+			else if (qType === "2") promptText += "\n\n答题要求：" + (blankCount ? "本题共有 " + blankCount + " 个空，请" : "请") + "按“第一空：答案\\n第二空：答案…”格式只给答案，不要解释。";
+			else if (qType === "3") promptText += "\n\n答题要求：请认真判断后，只回答“正确”或“错误”两个字，不要解释。";
+			else if (qType === "7") promptText += "\n\n答题要求：需要过程时分步简洁写出，并在最后单独一行给出最终答案；只需要结果时只写最终结果；如果是编程题，只给出完整代码，不要解释。";
+			else if (qType === "4" || qType === "5" || qType === "6") promptText += "\n\n答题要求：只给出简洁准确的答案，不要多余解释；编程题只给出完整代码。";
+			else promptText += "\n\n答题要求：直接给出准确答案，不要多余解释。";
 
 			// 3) 按题型给系统提示词
 			let systemPrompt = "你是一个答题助手。请根据题目给出准确答案，不要多余解释。";
@@ -3752,9 +3800,8 @@
 						: promptText
 				}
 			];
-			const maxTokensMap = { "0": 256, "1": 256, "3": 64, "2": 512, "4": 900, "5": 900, "6": 1200, "7": 2200 };
-			const mightReason = /(reason|thinking|qwq|qwen3|o1|o3|o4|gpt-5|r1|deepseek-v4)/i.test(String(mainCfg.model || ""));
-			const maxTokens = (mightReason && (qType === "0" || qType === "1" || qType === "3")) ? 1024 : (maxTokensMap[qType] || 1200);
+			const maxTokensMap = { "0": 2048, "1": 2048, "3": 2048, "2": 2048, "4": 4096, "5": 4096, "6": 4096, "7": 4096 };
+			const maxTokens = maxTokensMap[qType] || 4096;
 			let answer;
 			try {
 				answer = await callAIChat(mainCfg, messages, { maxTokens: maxTokens, temperature: 0 });

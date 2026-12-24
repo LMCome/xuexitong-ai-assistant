@@ -4,7 +4,7 @@
 >
 > 基于超星学习通满分助手二次开发，题库命中则自动填答，未命中时调用 DeepSeek / OpenAI / Kimi / 智谱GLM / 通义千问补全答案。
 
-![版本](https://img.shields.io/badge/version-3.3.0-blue.svg)
+![版本](https://img.shields.io/badge/version-3.4.0-blue.svg)
 ![油猴脚本](https://img.shields.io/badge/userscript-Tampermonkey-orange.svg)
 ![许可证](https://img.shields.io/badge/license-MIT-green.svg)
 
@@ -250,6 +250,14 @@ flowchart TD
 ---
 
 ## 九、更新日志
+
+**v3.4.0（2026-12-24）**
+
+- 所有模型/中转统一默认开启深度思考：请求体同时携带标准 `reasoning_effort: "high"` 与 `enable_thinking: true`，不再按模型名关闭思考
+- 遇到不支持思考参数的平台/模型时，400 会按字段自动剔除后重试；保留 `temperature`、`max_tokens` 兼容与 `max_completion_tokens` 转换，不写死任何单一模型或中转
+- 提高输出预算：选择/判断/填空/简答等默认 2048，主观题与编程题 4096；`finish_reason=length` 或空返回时保持高思考并放大到最高 32768 重试
+- 输出格式要求同步写进 user 消息，避免部分模型只读 system 时格式漂移
+- 答案缓存升级到 V3，避免复用旧版本思考被关闭时产生的错题缓存
 
 **v3.3.0（2026-12-24）**
 
