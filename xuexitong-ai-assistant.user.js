@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         学习通AI助手
 // @namespace    askAuto
-// @version      3.0.0
+// @version      3.1.0
 // @author       XZS
-// @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问多模型一键接入
+// @description  学习通AI答题助手，支持DeepSeek/OpenAI/Kimi/智谱GLM/通义千问/第三方中转站，支持模型列表自动拉取、图片题识图与代码题
 // @icon         https://vitejs.dev/logo.svg
 // @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js
 // @downloadURL   https://gh-proxy.com/https://raw.githubusercontent.com/LMCome/xuexitong-ai-assistant/main/xuexitong-ai-assistant.user.js
@@ -81,7 +81,8 @@
 	var cssLoader = (name) => _GM_addStyle(_GM_getResourceText(name));
 	cssLoader("element-plus");
 	var getConfig = () => {
-		return _GM_getValue("config") || defaultConfig$1;
+		var saved = _GM_getValue("config");
+		return saved && "object" == typeof saved ? Object.assign({}, defaultConfig$1, saved) : defaultConfig$1;
 	};
 	var defaultConfig$1 = {
 		debugger: false,
@@ -95,6 +96,10 @@
 		gptModel: "deepseek-chat",
 		gptBaseURL: "https://api.deepseek.com/v1",
 		gptService: "DeepSeek",
+		aiTimeout: 60,
+		visionModel: "",
+		visionBaseURL: "",
+		visionKey: "",
 		gpt: false,
 		gptType: [
 			"0",
@@ -122,7 +127,8 @@
 		{ name: "OpenAI", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", note: "需网络代理" },
 		{ name: "Kimi", baseURL: "https://api.moonshot.cn/v1", model: "kimi-k3", note: "模型ID请以官方实际为准" },
 		{ name: "智谱GLM", baseURL: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash-250414", note: "免费模型，ID请以官方实际为准" },
-		{ name: "通义千问", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", note: "模型ID请以官方实际为准" }
+		{ name: "通义千问", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", note: "阿里云百炼，兼容 OpenAI" },
+		{ name: "自定义 / 中转站", baseURL: "", model: "", note: "手动填写接口地址与模型，支持 one-api / new-api 等中转", custom: true }
 	];
 	var userConfig = [
 		{
@@ -227,28 +233,56 @@
 					label: "AI服务商",
 					type: "select",
 					value: defaultConfig$1.gptService,
-					desc: "选择后自动填入接口地址与默认模型，模型ID请以官方实际为准"
+					desc: "选择预设自动填入接口地址与默认模型；中转站请选“自定义 / 中转站”，或选任意预设后直接改地址"
 				},
 				{
 					name: "gptBaseURL",
 					label: "API地址",
 					type: "input",
 					value: defaultConfig$1.gptBaseURL,
-					desc: "选择服务商自动带出，也可手动修改"
+					desc: "填到 /v1 或 /compatible-mode/v1 即可（如百炼 https://dashscope.aliyuncs.com/compatible-mode/v1），脚本自动补全 /chat/completions"
 				},
 				{
 					name: "gptModel",
 					label: "模型名称",
 					type: "input",
 					value: defaultConfig$1.gptModel,
-					desc: "默认模型ID，请以官方实际为准，可手动修改"
+					desc: "填写 API 地址和 Key 后会自动拉取模型列表，可下拉选择，也可手动输入"
 				},
 				{
 					name: "gptKey",
 					label: "API Key",
 					type: "input",
 					value: defaultConfig$1.gptKey,
-					desc: "在对应AI平台申请的API密钥"
+					desc: "在对应AI平台或中转站申请的API密钥"
+				},
+				{
+					name: "visionModel",
+					label: "识图模型（选填）",
+					type: "input",
+					value: defaultConfig$1.visionModel,
+					desc: "遇到图片题时用它把图片转成文字，如 qwen-vl-max、glm-4v-flash、gpt-4o-mini；留空则尝试直接用上面的模型识图"
+				},
+				{
+					name: "visionBaseURL",
+					label: "识图 API 地址（选填）",
+					type: "input",
+					value: defaultConfig$1.visionBaseURL,
+					desc: "留空则复用上面的 API 地址"
+				},
+				{
+					name: "visionKey",
+					label: "识图 API Key（选填）",
+					type: "input",
+					value: defaultConfig$1.visionKey,
+					desc: "留空则复用上面的 API Key"
+				},
+				{
+					name: "aiTimeout",
+					label: "AI 超时(秒)",
+					type: "number",
+					value: defaultConfig$1.aiTimeout,
+					desc: "思考型模型较慢时可调大，默认 60"
 				}
 			]
 		}
@@ -543,6 +577,10 @@
 			const errors = (0, vue.ref)({});
 			const hasSaved = (0, vue.ref)(false);
 			const saveFailed = (0, vue.ref)(false);
+			const modelOptions = (0, vue.ref)([]);
+			const modelLoading = (0, vue.ref)(false);
+			const modelError = (0, vue.ref)("");
+			const modelHint = (0, vue.ref)("");
 			const hasErrors = (0, vue.computed)(() => Object.keys(errors.value).length > 0);
 			const saveStatus = (0, vue.computed)(() => {
 				if (saveFailed.value) return "自动保存失败，请继续编辑重试";
@@ -556,6 +594,8 @@
 				config: group.name === "base" ? [...group.config.filter(isToken), ...group.config.filter((field) => !isToken(field))] : group.config
 			}));
 			const fieldLabel = (field) => isToken(field) ? field.label.replace("秘钥", "授权码（秘钥）") : field.label;
+			let modelFetchTimer = null;
+			let lastModelQuery = "";
 			function onProviderChange(name) {
 				var picked = null;
 				for (var i = 0; i < AI_PROVIDERS.length; i++) {
@@ -563,8 +603,34 @@
 				}
 				if (!picked) return;
 				draft.gptService = picked.name;
+				if (picked.custom) return;
 				draft.gptBaseURL = picked.baseURL;
 				draft.gptModel = picked.model;
+				modelOptions.value = [];
+				modelError.value = "";
+				modelHint.value = "";
+				if (String(draft.gptKey || "").trim()) refreshModels(true);
+			}
+			async function refreshModels(silent) {
+				if (modelLoading.value) return;
+				var base = String(draft.gptBaseURL || "").trim();
+				var key = String(draft.gptKey || "").trim();
+				if (!base) { if (!silent) modelError.value = "请先填写 API 地址"; return; }
+				if (!key) { if (!silent) modelError.value = "请先填写 API Key"; return; }
+				modelLoading.value = true;
+				modelError.value = "";
+				modelHint.value = "正在获取模型列表…";
+				try {
+					var result = await fetchAIModelList(base, key, 20);
+					modelOptions.value = result.models;
+					lastModelQuery = base + "|" + key;
+					modelHint.value = "已获取 " + result.models.length + " 个对话模型" + (result.all.length > result.models.length ? "（已过滤 " + (result.all.length - result.models.length) + " 个非对话模型）" : "") + "，可下拉选择，也可直接输入筛选";
+				} catch (e) {
+					if (!silent || modelOptions.value.length === 0) modelError.value = "获取失败：" + (e && e.message ? e.message : String(e));
+					modelHint.value = "";
+				} finally {
+					modelLoading.value = false;
+				}
 			}
 			function autoSave() {
 				const nextErrors = {};
@@ -594,6 +660,19 @@
 				}
 			}
 			(0, vue.watch)(draft, autoSave, { flush: "sync" });
+			(0, vue.watch)(() => [draft.gptBaseURL, draft.gptKey], () => {
+				const base = String(draft.gptBaseURL || "").trim();
+				const key = String(draft.gptKey || "").trim();
+				if (!base || key.length < 16) return;
+				clearTimeout(modelFetchTimer);
+				modelFetchTimer = setTimeout(() => {
+					if (modelLoading.value || lastModelQuery === base + "|" + key) return;
+					refreshModels(true);
+				}, 800);
+			});
+			(0, vue.onMounted)(() => {
+				if (String(draft.gptBaseURL || "").trim() && String(draft.gptKey || "").trim() && !modelOptions.value.length) refreshModels(true);
+			});
 			return (_ctx, _cache) => {
 				return (0, vue.openBlock)(), (0, vue.createElementBlock)("form", {
 					class: "mf-settings",
@@ -656,6 +735,33 @@
 									autocomplete: "off",
 									"aria-describedby": `mf-${field.name}-help`
 								}, null, 8, _hoisted_9$2)), [[vue.vModelDynamic, draft[field.name]]]),
+
+                                field.name === "gptModel" ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("div", {
+                                    key: "model-tools",
+                                    class: "mf-model-tools"
+                                }, [
+                                    (0, vue.createElementVNode)("div", { class: "mf-model-row" }, [
+                                        (0, vue.createElementVNode)("button", {
+                                            type: "button",
+                                            class: "mf-model-btn",
+                                            disabled: modelLoading.value,
+                                            onClick: () => refreshModels(false)
+                                        }, (0, vue.toDisplayString)(modelLoading.value ? "获取中…" : "获取模型列表"), 9, ["disabled"]),
+                                        modelOptions.value.length ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("select", {
+                                            key: 0,
+                                            class: "mf-input mf-select mf-model-select",
+                                            "aria-label": "选择模型",
+                                            onChange: ($event) => { if ($event.target.value) draft.gptModel = $event.target.value; }
+                                        }, [
+                                            (0, vue.createElementVNode)("option", { value: "" }, "从列表选择模型（" + modelOptions.value.length + "）", 1),
+                                            ((0, vue.openBlock)(true), (0, vue.createElementBlock)(vue.Fragment, null, (0, vue.renderList)(modelOptions.value, (m) => {
+                                                return (0, vue.createElementVNode)("option", { key: m, value: m, selected: draft.gptModel === m }, (0, vue.toDisplayString)(m), 9, ["selected"]);
+                                            }), 128))
+                                        ])) : (0, vue.createCommentVNode)("", true)
+                                    ]),
+                                    modelHint.value ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("p", { key: 1, class: "mf-model-hint" }, (0, vue.toDisplayString)(modelHint.value), 1)) : (0, vue.createCommentVNode)("", true),
+                                    modelError.value ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("p", { key: 2, class: "mf-error" }, (0, vue.toDisplayString)(modelError.value), 1)) : (0, vue.createCommentVNode)("", true)
+                                ])) : (0, vue.createCommentVNode)("", true),
 								errors.value[field.name] ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("p", _hoisted_10$2, (0, vue.toDisplayString)(errors.value[field.name]), 1)) : (0, vue.createCommentVNode)("", true)
 							], 2);
 						}), 128))], 2)), [[vue.vShow, (0, vue.unref)(activeName) === group.name]]);
@@ -781,7 +887,7 @@
 							}, [
 								(0, vue.createElementVNode)("summary", null, [
 									(0, vue.createTextVNode)((0, vue.toDisplayString)(source.form), 1),
-									(0, vue.createElementVNode)("span", null, (0, vue.toDisplayString)(source.answer?.length ? "查看结果" : "暂无答案"), 1),
+									(0, vue.createElementVNode)("span", null, (0, vue.toDisplayString)(source.error ? "请求失败" : source.skipped ? "题库已命中，未调用" : source.answer?.length ? "查看结果" : "暂无答案"), 1),
 									(0, vue.createVNode)(_sfc_main$3, {
 										name: "arrow",
 										size: 14
@@ -791,6 +897,7 @@
 									class: "mf-source-answer",
 									innerHTML: answerText(source.answer) || "暂无答案"
 								}, null, 8, _hoisted_24$1),
+                                source.error ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("div", { key: 2, class: "mf-source-error" }, (0, vue.toDisplayString)(source.error), 1)) : (0, vue.createCommentVNode)("", true),
 								source.num != null ? ((0, vue.openBlock)(), (0, vue.createElementBlock)("div", _hoisted_25$1, [(0, vue.createElementVNode)("span", null, "已用 " + (0, vue.toDisplayString)(source.usenum), 1), (0, vue.createElementVNode)("span", null, "剩余 " + (0, vue.toDisplayString)(source.num), 1)])) : (0, vue.createCommentVNode)("", true)
 							], 8, _hoisted_23);
 						}), 128)),
@@ -1192,7 +1299,7 @@
 		notifyOwner(host.ownerDocument);
 		publish();
 	}
-	var panel_default = ":host{all:initial;--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light;--mf-accent:#16856c;--mf-accent-dark:#106850;--mf-ink:#213c35;--mf-muted:#738279;--mf-line:#e8eeeb;color:var(--mf-ink);text-align:left;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Microsoft YaHei,sans-serif;font-size:13px;font-weight:400;line-height:1.6}*,:before,:after{box-sizing:border-box}.mf-root{pointer-events:none}button,input{font:inherit}button{color:inherit;cursor:pointer}button,input,summary{-webkit-tap-highlight-color:transparent}button{background:0 0;border:0;margin:0}button:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}input:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}summary:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}h1,h2,h3,p,pre{margin:0}svg{vertical-align:middle;flex-shrink:0}.mf-panel{width:min(356px,100vw - 24px);max-height:min(760px,100vh - 24px);pointer-events:auto;isolation:isolate;background:#fff;border:1px solid #d9e4def2;border-radius:16px;flex-direction:column;max-height:min(760px,100dvh - 24px);display:flex;position:fixed;overflow:hidden;box-shadow:0 16px 48px -14px #173e3230,0 3px 12px #173e320d}.mf-header{cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;background:linear-gradient(115deg,#f7fbf8,#fff 80%);flex-shrink:0;align-items:center;gap:9px;padding:15px 14px;display:flex}.is-dragging .mf-header{cursor:grabbing}.mf-brand{color:#fff;background:var(--mf-accent);border-radius:10px;flex-shrink:0;place-items:center;width:34px;height:34px;display:grid;box-shadow:0 3px 8px #16856c26}.mf-brand-text{flex:1;min-width:0}.mf-brand-text h1{letter-spacing:.3px;white-space:nowrap;align-items:center;gap:6px;font-size:15px;font-weight:700;display:flex}.mf-brand-text h1 span{color:#648375;border:1px solid #d8e7df;border-radius:4px;padding:0 5px;font-size:10px;font-weight:500}.mf-brand-text p{color:#6f8176;letter-spacing:.3px;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;font-size:11px;overflow:hidden}.mf-window-actions{flex-shrink:0;align-items:center;gap:4px;display:flex}.mf-settings-button{min-height:30px;color:var(--mf-accent-dark);white-space:nowrap;background:#eaf6ef;border:1px solid #cce5d9;border-radius:8px;justify-content:center;align-items:center;gap:4px;padding:5px 7px;font-size:11px;font-weight:600;line-height:18px;transition:background .15s,border-color .15s;display:inline-flex}.mf-settings-button:hover,.mf-settings-button.is-active{background:#dcefe4;border-color:#add7c3}.mf-settings-button>svg{width:15px;height:15px}.mf-icon-button{color:#6e8277;border-radius:8px;place-items:center;width:28px;height:30px;transition:background .15s,color .15s;display:grid}.mf-icon-button:hover,.mf-icon-button.is-active{color:var(--mf-accent);background:#eaf5ef}.mf-tabs{border-bottom:1px solid var(--mf-line);flex-shrink:0;gap:22px;padding:0 16px;display:flex}.mf-tabs>button{color:#728078;white-space:nowrap;border-bottom:2px solid #0000;align-items:center;gap:5px;padding:9px 0 10px;font-size:12px;display:flex}.mf-tabs>button.is-active{border-bottom-color:var(--mf-accent);color:var(--mf-accent);font-weight:600}.mf-tab-count{font-variant-numeric:tabular-nums;background:#eff3f0;border-radius:5px;padding:0 5px;font-size:10px;line-height:16px}.mf-body{overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#cbdcd2 transparent;min-height:0;overflow-y:auto}.mf-task,.mf-logs,.mf-notice,.mf-settings{padding:16px}.mf-task-summary{align-items:center;gap:9px;display:flex}.mf-task-icon{color:var(--mf-accent);background:#eff6f1;border:1px solid #e6efe9;border-radius:10px;flex-shrink:0;place-items:center;width:40px;height:40px;display:grid}.mf-eyebrow{color:#72847a;letter-spacing:.8px;font-size:10px}.mf-task-summary h2{margin-top:1px;font-size:15px;font-weight:600}.mf-badge{color:var(--mf-accent);white-space:nowrap;background:#eef7f1;border-radius:20px;align-items:center;gap:5px;margin-left:auto;padding:3px 8px;font-size:10px;display:inline-flex}.mf-badge i,.mf-footer-status i{background:#48a681;border-radius:50%;flex-shrink:0;width:5px;height:5px}.mf-badge.is-waiting{color:#927e4c;background:#f8f4e9}.mf-badge.is-waiting i{background:#b49c5f}.mf-progress-row{color:#728078;justify-content:space-between;margin-top:16px;font-size:10px;display:flex}.mf-progress-row span:last-child{color:#5f8c78}.mf-progress{background:#edf3ee;border-radius:5px;height:5px;margin-top:6px;overflow:hidden}.mf-progress>span{border-radius:inherit;background:#399b7a;height:100%;transition:width .25s;display:block}.mf-question{border:1px solid #e3ebe5;border-radius:10px;margin-top:15px;padding:12px}.mf-question-heading{justify-content:space-between;align-items:center;gap:12px;display:flex}.mf-answer-status{color:#728078;font-size:10px}.mf-answer-status.primary{color:var(--mf-accent)}.mf-answer-status.danger{color:#c26b57}.mf-question h3{overflow-wrap:anywhere;margin-top:8px;font-size:13px;font-weight:500;line-height:1.75}.mf-answer{background:#f4f8f4;border-radius:7px;margin-top:11px;padding:9px 10px}.mf-answer pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#39715b;margin-top:4px;font-family:inherit;font-size:12px}.mf-loading{color:#708274;align-items:center;gap:7px;margin-top:6px;font-size:11px;display:flex}.mf-loading>span{background:#91b69f;border-radius:50%;width:6px;height:6px}.mf-question-section,.mf-sources{margin-top:17px}.mf-section-heading{justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;display:flex}.mf-section-heading h2,.mf-section-heading h3{font-size:12px;font-weight:600}.mf-section-heading>span{color:#748477;font-size:10px}.mf-auth-link{color:var(--mf-accent-dark);white-space:nowrap;background:#eef7f2;border-radius:5px;align-items:center;gap:4px;padding:3px 6px;font-size:11px;font-weight:500;line-height:18px;transition:background .15s;display:inline-flex}.mf-auth-link:hover{background:#dcefe4}.mf-question-grid{scrollbar-width:thin;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;max-height:120px;padding:2px;display:grid;overflow-y:auto}.mf-question-grid>button{color:#75867b;background:#f4f6f4;border:1px solid #e9ede8;border-radius:6px;height:28px;font-size:11px}.mf-question-grid>button.primary{color:#41816a;background:#edf6ef;border-color:#d9eadf}.mf-question-grid>button.danger{color:#bf8057;background:#fcf1ea;border-color:#f0e0d0}.mf-question-grid>button.is-current{background:var(--mf-accent);border-color:var(--mf-accent);color:#fff}.mf-question-grid>button:hover{box-shadow:0 0 0 2px #16856c24}.mf-sources details{border:1px solid var(--mf-line);border-radius:8px;margin-top:6px;padding:0 10px;overflow:hidden}.mf-sources summary{cursor:pointer;align-items:center;gap:5px;padding:8px 0;font-size:11px;list-style:none;display:flex}.mf-sources summary::-webkit-details-marker{display:none}.mf-sources summary>span{color:#768479;margin-left:auto;font-size:10px}.mf-sources details[open] summary>svg{transform:rotate(90deg)}.mf-source-answer{border-top:1px solid var(--mf-line);color:#68796d;overflow-wrap:anywhere;white-space:pre-wrap;padding:10px 0;font-size:11px;line-height:1.8}.mf-source-answer img{max-width:100%;height:auto}.mf-source-answer a{color:var(--mf-accent)}.mf-source-usage{color:#708175;gap:12px;padding-bottom:8px;font-size:10px;display:flex}.mf-help{color:#738376;margin-top:9px;font-size:10px;line-height:1.7}.mf-empty{text-align:center;color:#819487;padding:28px 12px 24px}.mf-empty-icon{color:#9bb4a3;background:#f7faf6;border:1px dashed #d4e4d8;border-radius:20px;place-items:center;width:60px;height:60px;margin:0 auto 14px;display:grid}.mf-empty h3{color:#587564;margin:12px 0 8px;font-size:13px;font-weight:500}.mf-empty p{color:#768777;max-width:235px;margin:auto;font-size:11px;line-height:1.9}.mf-panel-footer{border-top:1px solid var(--mf-line);background:#fbfcfa;flex-shrink:0;align-items:center;gap:15px;padding:9px 14px;display:flex}.mf-footer-status{color:#738578;overflow-wrap:anywhere;align-items:center;gap:6px;font-size:10px;display:flex}.mf-footer-status i{background:#99b4a0}.mf-version{color:#4f6b5c;white-space:nowrap;margin-left:auto;font-size:10px;font-weight:600;letter-spacing:.2px}.mf-logs ol{margin:0;padding:0;list-style:none}.mf-logs li{gap:9px;padding:0 0 16px;display:flex;position:relative}.mf-logs li:not(:last-child):before{content:\"\";background:#e8ede6;width:1px;position:absolute;top:13px;bottom:0;left:3px}.mf-log-dot{background:#b6c4b5;border-radius:50%;flex-shrink:0;width:7px;height:7px;margin-top:7px}.mf-logs .success .mf-log-dot{background:#61a17d}.mf-logs .error .mf-log-dot,.mf-logs .danger .mf-log-dot{background:#d59c84}.mf-logs time{color:#7b8b7b;font-variant-numeric:tabular-nums;font-size:10px}.mf-logs li p{color:#617363;overflow-wrap:anywhere;margin-top:3px;font-size:12px}.mf-notice h2{margin:10px 0 18px;font-size:15px;line-height:1.8}.mf-notice p{color:#71826d;margin:10px 0;font-size:12px;line-height:2}.mf-section-intro h2{font-size:15px;font-weight:600}.mf-section-intro p{color:#72826d;margin-top:4px;font-size:11px}.mf-segments{background:#f2f5ef;border-radius:9px;gap:4px;margin-top:16px;padding:4px;display:flex}.mf-segments button{color:#6f8168;border-radius:6px;flex:1;padding:6px 3px;font-size:11px}.mf-segments button.is-active{color:var(--mf-accent);background:#fff;box-shadow:0 1px 4px #233e2210}.mf-fields{padding-top:5px}.mf-field{padding-top:12px}.mf-fields-base{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;display:grid}.mf-fields-base .mf-field{min-width:0}.mf-fields-base .mf-field-token{grid-column:1/-1}.mf-field-token+.mf-field-token{margin-top:1px}.mf-field-label label{font-size:12px;font-weight:500;display:block}.mf-field-label p{color:#77866f;margin-top:3px;font-size:10px;line-height:1.6}.mf-input{color:#3b5136;background:#fff;border:1px solid #dfe7da;border-radius:7px;width:100%;min-width:0;height:34px;margin-top:7px;padding:6px 9px;font-size:12px;transition:border-color .15s}.mf-input::placeholder{color:#899680}.mf-input:focus{border-color:var(--mf-accent);outline:none;box-shadow:0 0 0 3px #16856c14}.mf-select{cursor:pointer;padding-left:8px}.mf-input[aria-invalid=true]{border-color:#c97660}.mf-field-switch{border-bottom:1px solid #eff2eb;justify-content:space-between;align-items:center;gap:16px;padding:13px 0;display:flex}.mf-switch{-webkit-appearance:none;appearance:none;cursor:pointer;background:#d9e1d5;border-radius:20px;flex-shrink:0;width:34px;height:20px;margin:0;transition:background .15s;position:relative}.mf-switch:after{content:\"\";background:#fff;border-radius:50%;width:14px;height:14px;transition:transform .15s;position:absolute;top:3px;left:3px;box-shadow:0 1px 3px #0002}.mf-switch:checked{background:var(--mf-accent)}.mf-switch:checked:after{transform:translate(14px)}.mf-error{color:#ba604d;margin-top:5px;font-size:11px}.mf-autosave{border-top:1px solid var(--mf-line);color:#6f8067;align-items:center;gap:7px;margin-top:18px;padding-top:14px;font-size:11px;display:flex}.mf-autosave.is-saved{color:var(--mf-accent)}.mf-autosave.is-error{color:#ba604d}.mf-launcher{cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;pointer-events:auto;text-align:left;background:#fff;border:1px solid #dce9df;border-radius:12px;align-items:center;gap:8px;width:max-content;max-width:calc(100vw - 24px);padding:9px 11px 9px 9px;font-size:12px;display:flex;position:fixed;box-shadow:0 5px 24px #153b2720}.mf-launcher.is-dragging{cursor:grabbing}.mf-launcher:hover{border-color:#b5d7c5;box-shadow:0 5px 26px #153b2730}.mf-launcher-icon{background:var(--mf-accent);color:#fff;border-radius:9px;place-items:center;width:32px;height:32px;display:grid}.mf-launcher small{color:#75876f;text-overflow:ellipsis;white-space:nowrap;margin-top:1px;font-size:10px;display:block;overflow:hidden}.mf-launcher>span:not(.mf-launcher-icon){min-width:0}.mf-launcher>svg{color:#81957a}@media (max-width:420px){.mf-task,.mf-settings,.mf-logs,.mf-notice{padding:14px}.mf-header{padding:14px 12px}.mf-tabs{gap:20px;padding:0 14px}.mf-question-grid{gap:5px}}@media (max-width:360px){.mf-header{gap:7px}.mf-brand-text h1 span{display:none}.mf-settings-button{padding-inline-start:6px;padding-inline-end:6px}}@media (prefers-reduced-motion:reduce){*,:before,:after{transition:none!important}}";
+	var panel_default = ":host{all:initial;--lightningcss-light:initial;--lightningcss-dark: ;color-scheme:light;--mf-accent:#16856c;--mf-accent-dark:#106850;--mf-ink:#213c35;--mf-muted:#738279;--mf-line:#e8eeeb;color:var(--mf-ink);text-align:left;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Microsoft YaHei,sans-serif;font-size:13px;font-weight:400;line-height:1.6}*,:before,:after{box-sizing:border-box}.mf-root{pointer-events:none}button,input{font:inherit}button{color:inherit;cursor:pointer}button,input,summary{-webkit-tap-highlight-color:transparent}button{background:0 0;border:0;margin:0}button:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}input:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}summary:focus-visible{outline-offset:3px;outline:3px solid #93d6c4}h1,h2,h3,p,pre{margin:0}svg{vertical-align:middle;flex-shrink:0}.mf-panel{width:min(356px,100vw - 24px);max-height:min(760px,100vh - 24px);pointer-events:auto;isolation:isolate;background:#fff;border:1px solid #d9e4def2;border-radius:16px;flex-direction:column;max-height:min(760px,100dvh - 24px);display:flex;position:fixed;overflow:hidden;box-shadow:0 16px 48px -14px #173e3230,0 3px 12px #173e320d}.mf-header{cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;background:linear-gradient(115deg,#f7fbf8,#fff 80%);flex-shrink:0;align-items:center;gap:9px;padding:15px 14px;display:flex}.is-dragging .mf-header{cursor:grabbing}.mf-brand{color:#fff;background:var(--mf-accent);border-radius:10px;flex-shrink:0;place-items:center;width:34px;height:34px;display:grid;box-shadow:0 3px 8px #16856c26}.mf-brand-text{flex:1;min-width:0}.mf-brand-text h1{letter-spacing:.3px;white-space:nowrap;align-items:center;gap:6px;font-size:15px;font-weight:700;display:flex}.mf-brand-text h1 span{color:#648375;border:1px solid #d8e7df;border-radius:4px;padding:0 5px;font-size:10px;font-weight:500}.mf-brand-text p{color:#6f8176;letter-spacing:.3px;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;font-size:11px;overflow:hidden}.mf-window-actions{flex-shrink:0;align-items:center;gap:4px;display:flex}.mf-settings-button{min-height:30px;color:var(--mf-accent-dark);white-space:nowrap;background:#eaf6ef;border:1px solid #cce5d9;border-radius:8px;justify-content:center;align-items:center;gap:4px;padding:5px 7px;font-size:11px;font-weight:600;line-height:18px;transition:background .15s,border-color .15s;display:inline-flex}.mf-settings-button:hover,.mf-settings-button.is-active{background:#dcefe4;border-color:#add7c3}.mf-settings-button>svg{width:15px;height:15px}.mf-icon-button{color:#6e8277;border-radius:8px;place-items:center;width:28px;height:30px;transition:background .15s,color .15s;display:grid}.mf-icon-button:hover,.mf-icon-button.is-active{color:var(--mf-accent);background:#eaf5ef}.mf-tabs{border-bottom:1px solid var(--mf-line);flex-shrink:0;gap:22px;padding:0 16px;display:flex}.mf-tabs>button{color:#728078;white-space:nowrap;border-bottom:2px solid #0000;align-items:center;gap:5px;padding:9px 0 10px;font-size:12px;display:flex}.mf-tabs>button.is-active{border-bottom-color:var(--mf-accent);color:var(--mf-accent);font-weight:600}.mf-tab-count{font-variant-numeric:tabular-nums;background:#eff3f0;border-radius:5px;padding:0 5px;font-size:10px;line-height:16px}.mf-body{overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#cbdcd2 transparent;min-height:0;overflow-y:auto}.mf-task,.mf-logs,.mf-notice,.mf-settings{padding:16px}.mf-task-summary{align-items:center;gap:9px;display:flex}.mf-task-icon{color:var(--mf-accent);background:#eff6f1;border:1px solid #e6efe9;border-radius:10px;flex-shrink:0;place-items:center;width:40px;height:40px;display:grid}.mf-eyebrow{color:#72847a;letter-spacing:.8px;font-size:10px}.mf-task-summary h2{margin-top:1px;font-size:15px;font-weight:600}.mf-badge{color:var(--mf-accent);white-space:nowrap;background:#eef7f1;border-radius:20px;align-items:center;gap:5px;margin-left:auto;padding:3px 8px;font-size:10px;display:inline-flex}.mf-badge i,.mf-footer-status i{background:#48a681;border-radius:50%;flex-shrink:0;width:5px;height:5px}.mf-badge.is-waiting{color:#927e4c;background:#f8f4e9}.mf-badge.is-waiting i{background:#b49c5f}.mf-progress-row{color:#728078;justify-content:space-between;margin-top:16px;font-size:10px;display:flex}.mf-progress-row span:last-child{color:#5f8c78}.mf-progress{background:#edf3ee;border-radius:5px;height:5px;margin-top:6px;overflow:hidden}.mf-progress>span{border-radius:inherit;background:#399b7a;height:100%;transition:width .25s;display:block}.mf-question{border:1px solid #e3ebe5;border-radius:10px;margin-top:15px;padding:12px}.mf-question-heading{justify-content:space-between;align-items:center;gap:12px;display:flex}.mf-answer-status{color:#728078;font-size:10px}.mf-answer-status.primary{color:var(--mf-accent)}.mf-answer-status.danger{color:#c26b57}.mf-question h3{overflow-wrap:anywhere;margin-top:8px;font-size:13px;font-weight:500;line-height:1.75}.mf-answer{background:#f4f8f4;border-radius:7px;margin-top:11px;padding:9px 10px}.mf-answer pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#39715b;margin-top:4px;font-family:inherit;font-size:12px}.mf-loading{color:#708274;align-items:center;gap:7px;margin-top:6px;font-size:11px;display:flex}.mf-loading>span{background:#91b69f;border-radius:50%;width:6px;height:6px}.mf-question-section,.mf-sources{margin-top:17px}.mf-section-heading{justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;display:flex}.mf-section-heading h2,.mf-section-heading h3{font-size:12px;font-weight:600}.mf-section-heading>span{color:#748477;font-size:10px}.mf-auth-link{color:var(--mf-accent-dark);white-space:nowrap;background:#eef7f2;border-radius:5px;align-items:center;gap:4px;padding:3px 6px;font-size:11px;font-weight:500;line-height:18px;transition:background .15s;display:inline-flex}.mf-auth-link:hover{background:#dcefe4}.mf-question-grid{scrollbar-width:thin;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;max-height:120px;padding:2px;display:grid;overflow-y:auto}.mf-question-grid>button{color:#75867b;background:#f4f6f4;border:1px solid #e9ede8;border-radius:6px;height:28px;font-size:11px}.mf-question-grid>button.primary{color:#41816a;background:#edf6ef;border-color:#d9eadf}.mf-question-grid>button.danger{color:#bf8057;background:#fcf1ea;border-color:#f0e0d0}.mf-question-grid>button.is-current{background:var(--mf-accent);border-color:var(--mf-accent);color:#fff}.mf-question-grid>button:hover{box-shadow:0 0 0 2px #16856c24}.mf-sources details{border:1px solid var(--mf-line);border-radius:8px;margin-top:6px;padding:0 10px;overflow:hidden}.mf-sources summary{cursor:pointer;align-items:center;gap:5px;padding:8px 0;font-size:11px;list-style:none;display:flex}.mf-sources summary::-webkit-details-marker{display:none}.mf-sources summary>span{color:#768479;margin-left:auto;font-size:10px}.mf-sources details[open] summary>svg{transform:rotate(90deg)}.mf-source-answer{border-top:1px solid var(--mf-line);color:#68796d;overflow-wrap:anywhere;white-space:pre-wrap;padding:10px 0;font-size:11px;line-height:1.8}.mf-source-answer img{max-width:100%;height:auto}.mf-source-answer a{color:var(--mf-accent)}.mf-source-usage{color:#708175;gap:12px;padding-bottom:8px;font-size:10px;display:flex}.mf-help{color:#738376;margin-top:9px;font-size:10px;line-height:1.7}.mf-empty{text-align:center;color:#819487;padding:28px 12px 24px}.mf-empty-icon{color:#9bb4a3;background:#f7faf6;border:1px dashed #d4e4d8;border-radius:20px;place-items:center;width:60px;height:60px;margin:0 auto 14px;display:grid}.mf-empty h3{color:#587564;margin:12px 0 8px;font-size:13px;font-weight:500}.mf-empty p{color:#768777;max-width:235px;margin:auto;font-size:11px;line-height:1.9}.mf-panel-footer{border-top:1px solid var(--mf-line);background:#fbfcfa;flex-shrink:0;align-items:center;gap:15px;padding:9px 14px;display:flex}.mf-footer-status{color:#738578;overflow-wrap:anywhere;align-items:center;gap:6px;font-size:10px;display:flex}.mf-footer-status i{background:#99b4a0}.mf-version{color:#4f6b5c;white-space:nowrap;margin-left:auto;font-size:10px;font-weight:600;letter-spacing:.2px}.mf-logs ol{margin:0;padding:0;list-style:none}.mf-logs li{gap:9px;padding:0 0 16px;display:flex;position:relative}.mf-logs li:not(:last-child):before{content:\"\";background:#e8ede6;width:1px;position:absolute;top:13px;bottom:0;left:3px}.mf-log-dot{background:#b6c4b5;border-radius:50%;flex-shrink:0;width:7px;height:7px;margin-top:7px}.mf-logs .success .mf-log-dot{background:#61a17d}.mf-logs .error .mf-log-dot,.mf-logs .danger .mf-log-dot{background:#d59c84}.mf-logs time{color:#7b8b7b;font-variant-numeric:tabular-nums;font-size:10px}.mf-logs li p{color:#617363;overflow-wrap:anywhere;margin-top:3px;font-size:12px}.mf-notice h2{margin:10px 0 18px;font-size:15px;line-height:1.8}.mf-notice p{color:#71826d;margin:10px 0;font-size:12px;line-height:2}.mf-section-intro h2{font-size:15px;font-weight:600}.mf-section-intro p{color:#72826d;margin-top:4px;font-size:11px}.mf-segments{background:#f2f5ef;border-radius:9px;gap:4px;margin-top:16px;padding:4px;display:flex}.mf-segments button{color:#6f8168;border-radius:6px;flex:1;padding:6px 3px;font-size:11px}.mf-segments button.is-active{color:var(--mf-accent);background:#fff;box-shadow:0 1px 4px #233e2210}.mf-fields{padding-top:5px}.mf-field{padding-top:12px}.mf-fields-base{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;display:grid}.mf-fields-base .mf-field{min-width:0}.mf-fields-base .mf-field-token{grid-column:1/-1}.mf-field-token+.mf-field-token{margin-top:1px}.mf-field-label label{font-size:12px;font-weight:500;display:block}.mf-field-label p{color:#77866f;margin-top:3px;font-size:10px;line-height:1.6}.mf-input{color:#3b5136;background:#fff;border:1px solid #dfe7da;border-radius:7px;width:100%;min-width:0;height:34px;margin-top:7px;padding:6px 9px;font-size:12px;transition:border-color .15s}.mf-input::placeholder{color:#899680}.mf-input:focus{border-color:var(--mf-accent);outline:none;box-shadow:0 0 0 3px #16856c14}.mf-select{cursor:pointer;padding-left:8px}.mf-input[aria-invalid=true]{border-color:#c97660}.mf-field-switch{border-bottom:1px solid #eff2eb;justify-content:space-between;align-items:center;gap:16px;padding:13px 0;display:flex}.mf-switch{-webkit-appearance:none;appearance:none;cursor:pointer;background:#d9e1d5;border-radius:20px;flex-shrink:0;width:34px;height:20px;margin:0;transition:background .15s;position:relative}.mf-switch:after{content:\"\";background:#fff;border-radius:50%;width:14px;height:14px;transition:transform .15s;position:absolute;top:3px;left:3px;box-shadow:0 1px 3px #0002}.mf-switch:checked{background:var(--mf-accent)}.mf-switch:checked:after{transform:translate(14px)}.mf-error{color:#ba604d;margin-top:5px;font-size:11px}.mf-autosave{border-top:1px solid var(--mf-line);color:#6f8067;align-items:center;gap:7px;margin-top:18px;padding-top:14px;font-size:11px;display:flex}.mf-autosave.is-saved{color:var(--mf-accent)}.mf-autosave.is-error{color:#ba604d}.mf-launcher{cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;pointer-events:auto;text-align:left;background:#fff;border:1px solid #dce9df;border-radius:12px;align-items:center;gap:8px;width:max-content;max-width:calc(100vw - 24px);padding:9px 11px 9px 9px;font-size:12px;display:flex;position:fixed;box-shadow:0 5px 24px #153b2720}.mf-launcher.is-dragging{cursor:grabbing}.mf-launcher:hover{border-color:#b5d7c5;box-shadow:0 5px 26px #153b2730}.mf-launcher-icon{background:var(--mf-accent);color:#fff;border-radius:9px;place-items:center;width:32px;height:32px;display:grid}.mf-launcher small{color:#75876f;text-overflow:ellipsis;white-space:nowrap;margin-top:1px;font-size:10px;display:block;overflow:hidden}.mf-launcher>span:not(.mf-launcher-icon){min-width:0}.mf-launcher>svg{color:#81957a}.mf-model-tools{margin-top:6px}.mf-model-row{display:flex;gap:6px;align-items:center}.mf-model-btn{flex-shrink:0;height:28px;padding:0 9px;border:1px solid #cce5d9;background:#eaf6ef;color:var(--mf-accent-dark);border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap}.mf-model-btn:hover{background:#dcefe4}.mf-model-btn[disabled]{opacity:.6;cursor:default}.mf-model-select{flex:1;height:28px;margin-top:0;font-size:11px;padding-left:6px}.mf-model-hint{color:#6f8067;font-size:10px;margin-top:5px;line-height:1.5}.mf-source-error{color:#ba604d;padding:0 0 8px;font-size:10px;line-height:1.6;overflow-wrap:anywhere}@media (max-width:420px){.mf-task,.mf-settings,.mf-logs,.mf-notice{padding:14px}.mf-header{padding:14px 12px}.mf-tabs{gap:20px;padding:0 14px}.mf-question-grid{gap:5px}}@media (max-width:360px){.mf-header{gap:7px}.mf-brand-text h1 span{display:none}.mf-settings-button{padding-inline-start:6px;padding-inline-end:6px}}@media (prefers-reduced-motion:reduce){*,:before,:after{transition:none!important}}";
 	var SETTINGS_HOST = "xxai-settings-root";
 	var TASK_HOST = "xxai-task-root";
 	function uiDocument() {
@@ -1278,7 +1385,7 @@
 				"Content-Type": "POST" == method ? "application/json" : "text/plain",
 				Referer: this.windowz.location.href,
 				v: _GM_info.script.version,
-				key: defaultConfig.thtoken || "",
+				key: getConfig().thtoken || "",
 				uid: _unsafeWindow.uid || ((_a = _unsafeWindow == null ? void 0 : _unsafeWindow.getCookie) == null ? void 0 : _a.call(_unsafeWindow, "_uid")) || "",
 				...headers
 			}), new Promise((resolve, reject) => {
@@ -1303,7 +1410,7 @@
 		async getAnswer(questionData) {
 			return defaultConfig = getConfig(), new Promise((resolve) => {
 				questionData = {
-					key: defaultConfig.thtoken || "",
+					key: getConfig().thtoken || "",
 					...questionData
 				}, this.defaultRequest(`${this.api1}/search`, "POST", questionData, {}, true).then((res) => {
 					const data = JSON.parse(res.responseText);
@@ -1330,7 +1437,7 @@
 				let ques = { question: questionData.question };
 				this.defaultRequest(this.api2, "POST", ques, {
 					"Content-Type": "application/json",
-					Authorization: defaultConfig.yztoken,
+					Authorization: getConfig().yztoken,
 					"X-Forwarded-For": ip,
 					"X-Real-IP": ip
 				}).then((response) => {
@@ -1437,40 +1544,145 @@
 			}).catch();
 		}
 	};
+	var extractRichText = function(root, imageCollector, whereLabel) {
+		if (!root) return "";
+		const collector = imageCollector || [];
+		const blocks = [];
+		let out = "";
+		const addImage = function(img) {
+			let src = img.getAttribute("data-original") || img.getAttribute("data-src") || img.getAttribute("data-url") || img.getAttribute("src") || "";
+			src = String(src || "").trim();
+			if (!src || /^data:image\/svg/i.test(src)) return "";
+			if (/loading|placeholder|blank\.gif|spacer/i.test(src) && !/^data:image\//i.test(src)) {
+				const w = parseInt(img.getAttribute("width") || "0", 10), h = parseInt(img.getAttribute("height") || "0", 10);
+				if (!w || w < 40 || !h || h < 40) return "";
+			}
+			try {
+				if (!/^data:/i.test(src)) src = new URL(src, (img.ownerDocument && img.ownerDocument.baseURI) || location.href).href;
+			} catch (e) {}
+			for (let i = 0; i < collector.length; i++) {
+				if (collector[i].url === src) return "[" + collector[i].id + "]";
+			}
+			if (collector.length >= 8) return "";
+			const id = "图" + (collector.length + 1);
+			collector.push({ id: id, url: src, where: whereLabel || "题干" });
+			return "[" + id + "]";
+		};
+		const walk = function(node) {
+			if (!node) return;
+			if (node.nodeType === 3) { out += node.nodeValue || ""; return; }
+			if (node.nodeType !== 1) return;
+			const tag = node.tagName ? node.tagName.toUpperCase() : "";
+			if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return;
+			if (tag === "IMG") { out += addImage(node); return; }
+			if (tag === "BR") { out += "\n"; return; }
+			if (tag === "PRE" || tag === "CODE") {
+				const raw = String(node.textContent || "").replace(/\r\n?/g, "\n");
+				const token = "\u0000BLOCK" + blocks.length + "\u0000";
+				blocks.push(tag === "PRE" ? raw.replace(/^\n+|\n+$/g, "") : raw);
+				if (tag === "PRE") {
+					out += "\n" + token + "\n";
+					const imgs = node.querySelectorAll ? node.querySelectorAll("img") : [];
+					if (imgs.length) {
+						let extra = "";
+						for (let ii = 0; ii < imgs.length; ii++) extra += addImage(imgs[ii]);
+						if (extra) out += "\n" + extra + "\n";
+					}
+				} else out += token;
+				return;
+			}
+			const block = /^(P|DIV|LI|TR|H[1-6]|TABLE|UL|OL|SECTION|ARTICLE|BLOCKQUOTE|DD|DT)$/.test(tag);
+			if (block) out += "\n";
+			for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+			if (block) out += "\n";
+		};
+		walk(root);
+		let text = out.replace(/\r\n?/g, "\n")
+			.split("\n")
+			.map(function(line) {
+				if (/^\u0000BLOCK\d+\u0000$/.test(line.trim())) return line.trim();
+				let lead = "";
+				const leadMatch = line.match(/^[\u00a0\u3000\t]+/);
+				if (leadMatch) lead = leadMatch[0].replace(/[\u00a0\u3000\t]/g, "  ");
+				return lead + line.replace(/^[\u00a0\u3000 \t]+/, "").replace(/[\u00a0\u3000 \t]+/g, " ").replace(/ +$/g, "");
+			})
+			.join("\n")
+			.replace(/\n{3,}/g, "\n\n");
+		for (let bi = 0; bi < blocks.length; bi++) {
+			text = text.replace("\u0000BLOCK" + bi + "\u0000", function() { return blocks[bi]; });
+		}
+		return text.trim();
+	};
+	var inferQuestionType = function(inputEl, labelText) {
+		if (inputEl && inputEl.value != null && String(inputEl.value).trim() !== "") return String(inputEl.value).trim();
+		const label = String(labelText || "");
+		const m = label.match(/【(.+?)】/);
+		const name = m ? m[1] : label;
+		for (const key of Object.keys(questionType)) {
+			if (name.indexOf(key) !== -1) return questionType[key];
+		}
+		return "0";
+	};
+	var extractOptions = function(optionEls, collector) {
+		const letters = "ABCDEFGH";
+		const optionText = [];
+		for (let i = 0; i < optionEls.length; i++) {
+			const where = "选项" + (letters[i] || String(i + 1));
+			optionText.push(extractRichText(optionEls[i], collector, where));
+		}
+		return optionText;
+	};
 	var getQuestion = (type, html) => {
-		let questionHtml, questionText, questionTypeId, optionHtml, tokenHtml, workType, optionText, index;
-		switch (type) {
-			case "1": return workType = "zj", questionHtml = Array.from(html.querySelectorAll(".clearfix .fontLabel")), questionText = cl(removeHtml(questionHtml[0].innerHTML)), questionTypeId = html.querySelectorAll("input[name^=answertype]")[0].value, optionHtml = Array.from(html.querySelectorAll("ul")[0].querySelectorAll("li .after")), tokenHtml = html.innerHTML, optionText = [], optionHtml.forEach(function(item) {
-				optionText.push(removeHtml(item.innerHTML));
-			}), {
+		const collector = [];
+		if (type === "1") {
+			const workType = "zj";
+			const titleEl = html.querySelector(".clearfix .fontLabel") || html.querySelector(".Zy_TItle .clearfix") || html.querySelector(".mark_name") || html;
+			const questionText = cl(extractRichText(titleEl, collector, "题干"));
+			const typeInput = html.querySelector("input[name^=answertype]");
+			const questionTypeId = inferQuestionType(typeInput, extractRichText(titleEl, null, "类型"));
+			let ulEl = html.querySelector("ul");
+			let optionHtml = ulEl ? Array.from(ulEl.querySelectorAll("li .after")) : [];
+			if (!optionHtml.length && ulEl) optionHtml = Array.from(ulEl.querySelectorAll("li"));
+			const optionText = extractOptions(optionHtml, collector);
+			return {
 				question: questionText,
 				options: optionText,
 				type: questionTypeId,
-				questionData: tokenHtml,
-				workType
+				questionData: html.innerHTML,
+				workType,
+				images: collector
 			};
-			case "2":
-				workType = "zy", questionHtml = Array.from(html.querySelectorAll(".mark_name")), index = questionHtml[0].innerHTML.indexOf("</span>"), questionText = cl(removeHtml(questionHtml[0].innerHTML.substring(index + 7))), questionHtml[0].getElementsByTagName("span")[0].innerHTML.replace("(", "").replace(")", "").split(",")[0], questionTypeId = html.querySelectorAll("input[name^=answertype]")[0].value, optionHtml = Array.from(html.querySelectorAll(".answer_p")), tokenHtml = html.innerHTML, optionText = [];
-				for (let i = 0; i < optionHtml.length; i++) optionText.push(removeHtml(optionHtml[i].innerHTML));
-				return {
-					question: questionText,
-					options: optionText,
-					type: questionTypeId,
-					questionData: tokenHtml,
-					workType
-				};
-			case "3":
-				workType = "ks", questionHtml = Array.from(document.getElementsByClassName("mark_name colorDeep")), index = questionHtml[0].innerHTML.indexOf("</span>"), questionText = cl(removeHtml(questionHtml[0].innerHTML.substring(index + 7))), questionHtml[0].getElementsByTagName("span")[0].innerHTML.replace("(", "").replace(")", "").split(",")[0], questionTypeId = document.querySelectorAll("input[name^=type]")[1].value, optionHtml = Array.from(document.getElementsByClassName("answer_p")), tokenHtml = document.getElementsByClassName("mark_table")[0].innerHTML, optionText = [];
-				for (let i = 0; i < optionHtml.length; i++) optionText.push(removeHtml(optionHtml[i].innerHTML));
-				return {
-					question: questionText,
-					options: optionText,
-					type: questionTypeId,
-					questionData: tokenHtml,
-					workType
-				};
 		}
+		if (type === "2" || type === "3") {
+			const workType = type === "2" ? "zy" : "ks";
+			const root = type === "3" ? (html && html.querySelector ? html : document) : html;
+			const markEl = type === "3"
+				? (root.querySelector(".mark_name.colorDeep") || root.querySelector(".mark_name") || root)
+				: (root.querySelector(".mark_name") || root);
+			const titleClone = markEl.cloneNode(true);
+			const labelEl = titleClone.querySelector("span");
+			let labelText = "";
+			if (labelEl) { labelText = labelEl.textContent || ""; labelEl.remove(); }
+			const questionText = cl(extractRichText(titleClone, collector, "题干"));
+			const typeInput = type === "3"
+				? (root.querySelectorAll("input[name^=type]")[1] || root.querySelector("input[name^=type]"))
+				: root.querySelector("input[name^=answertype]");
+			const questionTypeId = inferQuestionType(typeInput, labelText || questionText);
+			const optionHtml = Array.from(root.querySelectorAll(".answer_p"));
+			const optionText = extractOptions(optionHtml, collector);
+			const tokenEl = type === "3" ? (document.getElementsByClassName("mark_table")[0] || root) : root;
+			return {
+				question: questionText,
+				options: optionText,
+				type: questionTypeId,
+				questionData: tokenEl.innerHTML,
+				workType,
+				images: collector
+			};
+		}
+		return { question: "", options: [], type: "0", questionData: "", workType: "", images: [] };
 	};
+
 	function getDefaultExportFromCjs(x) {
 		return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, "default") ? x.default : x;
 	}
@@ -2978,188 +3190,551 @@
 			}), fontElement.innerHTML = html, fontElement.classList.remove("font-cxsecret");
 		});
 	};
-	
+
+	var lastAIError = "";
+	var visionTranscriptCache = {};
+
+	var trimAIBase = function(baseURL) {
+		let s = String(baseURL || "").trim();
+		if (!s) return "";
+		if (!/^https?:\/\//i.test(s)) s = "https://" + s;
+		s = s.replace(/[?#].*$/, "").replace(/\/+$/, "");
+		return s;
+	};
+	var getAIChatEndpoints = function(baseURL) {
+		let base = trimAIBase(baseURL);
+		if (!base) return [];
+		if (/\/chat\/completions$/i.test(base)) return [base];
+		base = base.replace(/\/models$/i, "");
+		const list = [base + "/chat/completions"];
+		if (!/\/v\d+[a-z0-9]*$/i.test(base) && !/\/compatible-mode\/v\d+$/i.test(base) && !/\/api\/paas\/v\d+$/i.test(base)) {
+			list.push(base + "/v1/chat/completions");
+		}
+		return Array.from(new Set(list));
+	};
+	var getAIModelEndpoints = function(baseURL) {
+		let base = trimAIBase(baseURL);
+		if (!base) return [];
+		base = base.replace(/\/chat\/completions$/i, "").replace(/\/models$/i, "");
+		if (/\/v\d+[a-z0-9]*$/i.test(base) || /\/compatible-mode\/v\d+$/i.test(base) || /\/api\/paas\/v\d+$/i.test(base)) return [base + "/models"];
+		return Array.from(new Set([base + "/v1/models", base + "/models"]));
+	};
+	var aiHttpRequest = function(opts) {
+		return new Promise(function(resolve, reject) {
+			_GM_xmlhttpRequest({
+				method: opts.method || "GET",
+				url: opts.url,
+				headers: opts.headers || {},
+				data: opts.data,
+				timeout: opts.timeout || 60000,
+				onload: function(res) { resolve(res); },
+				onerror: function(err) { reject(new Error("网络请求失败：" + (err && err.error ? err.error : "无法连接接口地址"))); },
+				ontimeout: function() { reject(new Error("请求超时（" + Math.round((opts.timeout || 60000) / 1000) + " 秒）")); }
+			});
+		});
+	};
+	var parseAIError = function(res) {
+		const text = (res && res.responseText) || "";
+		let detail = "";
+		try {
+			const j = JSON.parse(text);
+			const err = j && j.error ? j.error : j;
+			detail = err && (err.message || err.msg || err.detail || err.error_msg);
+			if (detail && typeof detail !== "string") detail = JSON.stringify(detail);
+			if (!detail && j && j.message) detail = j.message;
+		} catch (e) {
+			detail = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+		}
+		return detail || ("HTTP " + (res && res.status));
+	};
+	var extractAIContent = function(data) {
+		if (!data) return "";
+		const choice = data.choices && data.choices[0];
+		if (!choice) return "";
+		const msg = choice.message || choice;
+		let content = msg.content;
+		if (Array.isArray(content)) content = content.map(function(p) { return typeof p === "string" ? p : (p && (p.text || p.content)) || ""; }).join("");
+		if (content == null && msg.text != null) content = msg.text;
+		content = content == null ? "" : String(content);
+		content = content.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^[\s\S]*?<\/think>/i, "").trim();
+		return content;
+	};
+	var callAIChat = async function(cfg, messages, options) {
+		options = options || {};
+		const endpoints = getAIChatEndpoints(cfg && cfg.baseURL);
+		if (!endpoints.length) throw new Error("未填写 API 地址");
+		const key = String((cfg && cfg.key) || "").trim();
+		if (!key) throw new Error("未填写 API Key");
+		const timeout = Math.max(5, Number(cfg.timeout) || 60) * 1000;
+		let body = {
+			model: cfg.model,
+			messages: messages,
+			temperature: options.temperature != null ? options.temperature : 0.2,
+			max_tokens: options.maxTokens || 1800
+		};
+		let lastErr = null;
+		for (let i = 0; i < endpoints.length; i++) {
+			const url = endpoints[i];
+			let tries = 0;
+			while (tries < 3) {
+				tries++;
+				let res;
+				try {
+					res = await aiHttpRequest({
+						method: "POST",
+						url: url,
+						headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
+						data: JSON.stringify(body),
+						timeout: timeout
+					});
+				} catch (e) {
+					if (!lastErr) lastErr = e;
+					break;
+				}
+				const status = res.status || 0;
+				if (status === 200) {
+					let data;
+					try { data = JSON.parse(res.responseText || ""); } catch (e2) { throw new Error("接口返回的不是 JSON：" + String(res.responseText || "").slice(0, 120)); }
+					if (data && data.error) {
+						const em = data.error.message || data.error.msg || JSON.stringify(data.error);
+						throw new Error("接口返回错误：" + em);
+					}
+					const content = extractAIContent(data);
+					if (!content) {
+						const finish = data && data.choices && data.choices[0] && data.choices[0].finish_reason;
+						throw new Error("模型返回内容为空" + (finish ? "（finish_reason=" + finish + "）" : "") + "，可尝试关闭思考模式或更换模型");
+					}
+					return content;
+				}
+				const detail = parseAIError(res);
+				const err = new Error("HTTP " + status + "：" + detail);
+				err.httpStatus = status;
+				if (status === 404) {
+					if (!lastErr) lastErr = err;
+					break;
+				}
+				if (!lastErr || lastErr.httpStatus === 404) lastErr = err;
+				if (status === 400) {
+					const lower = detail.toLowerCase();
+					let changed = false;
+					if (/enable_thinking/.test(lower) && body.enable_thinking !== false) {
+						body = Object.assign({}, body, { enable_thinking: false });
+						changed = true;
+					}
+					if (/temperature/.test(lower) && /(unsupported|not support|does not support|invalid|must be|only|deprecated)/.test(lower)) {
+						if ("temperature" in body) { body = Object.assign({}, body); delete body.temperature; changed = true; }
+					}
+					if (/max_tokens/.test(lower) && /(unsupported|not support|does not support|max_completion_tokens|invalid)/.test(lower)) {
+						if ("max_tokens" in body) { body = Object.assign({}, body); body.max_completion_tokens = body.max_tokens; delete body.max_tokens; changed = true; }
+					}
+					if (changed) continue;
+				}
+				if (status === 401 || status === 403 || status === 429) throw err;
+				break;
+			}
+		}
+		throw lastErr || new Error("AI 请求失败");
+	};
+	var filterChatModels = function(ids) {
+		const blacklist = /(embed|embedding|rerank|whisper|tts|speech|asr|transcribe|translation|translate|realtime|audio|voice|cosyvoice|sambert|paraformer|moderation|image-generation|images?$|video|wanx|wan2|flux|stable-diffusion|dall-e|gpt-image|sora|veo|seedance|seedream|kling|hailuo|bge-|gte-|text-similarity|m3e|-ocr)/i;
+		const keep = ids.filter(function(id) { return !blacklist.test(id); });
+		return keep.length ? keep : ids;
+	};
+	var fetchAIModelList = async function(baseURL, key, timeoutSec) {
+		const endpoints = getAIModelEndpoints(baseURL);
+		if (!endpoints.length) throw new Error("请先填写 API 地址");
+		const token = String(key || "").trim();
+		if (!token) throw new Error("请先填写 API Key");
+		const timeout = Math.max(5, Number(timeoutSec) || 20) * 1000;
+		let lastErr = null;
+		for (let i = 0; i < endpoints.length; i++) {
+			let res;
+			try {
+				res = await aiHttpRequest({
+					method: "GET",
+					url: endpoints[i],
+					headers: { "Authorization": "Bearer " + token, "Accept": "application/json" },
+					timeout: timeout
+				});
+			} catch (e) { if (!lastErr) lastErr = e; continue; }
+			const status = res.status || 0;
+			if (status !== 200) {
+				const err = new Error("HTTP " + status + "：" + parseAIError(res));
+				err.httpStatus = status;
+				if (!lastErr || lastErr.httpStatus === 404) lastErr = err;
+				if (status === 401 || status === 403) break;
+				continue;
+			}
+			let data;
+			try { data = JSON.parse(res.responseText || ""); } catch (e3) { if (!lastErr) lastErr = new Error("模型列表返回的不是 JSON"); continue; }
+			const raw = Array.isArray(data) ? data : (data && (data.data || data.models || data.list)) || [];
+			const ids = [];
+			for (let j = 0; j < raw.length; j++) {
+				const it = raw[j];
+				const id = typeof it === "string" ? it : it && (it.id || it.model || it.name);
+				if (typeof id === "string" && id && ids.indexOf(id) === -1) ids.push(id);
+			}
+			if (!ids.length) { if (!lastErr) lastErr = new Error("接口未返回模型列表"); continue; }
+			return { all: ids, models: filterChatModels(ids) };
+		}
+		throw lastErr || new Error("获取模型列表失败");
+	};
+	var looksLikeVisionModel = function(name) {
+		return /(vl|vision|gpt-4o|gpt-4\.1|gpt-5|o1|o3|o4|glm-4v|glm-4\.\dv|gemini|claude|internvl|llava|pixtral|omni|qvq)/i.test(String(name || ""));
+	};
+	var gmFetchBinary = function(url, timeout) {
+		return new Promise(function(resolve, reject) {
+			_GM_xmlhttpRequest({
+				method: "GET",
+				url: url,
+				responseType: "arraybuffer",
+				timeout: timeout || 20000,
+				onload: function(res) {
+					if (res.status && res.status >= 400) { reject(new Error("HTTP " + res.status)); return; }
+					if (!res.response) { reject(new Error("图片内容为空")); return; }
+					resolve(res.response);
+				},
+				onerror: function() { reject(new Error("图片下载失败")); },
+				ontimeout: function() { reject(new Error("图片下载超时")); }
+			});
+		});
+	};
+	var blobToDataURL = function(blob) {
+		return new Promise(function(resolve, reject) {
+			const reader = new FileReader();
+			reader.onload = function() { resolve(String(reader.result || "")); };
+			reader.onerror = function() { reject(new Error("图片读取失败")); };
+			reader.readAsDataURL(blob);
+		});
+	};
+	var downscaleDataURL = function(dataUrl, maxSide) {
+		return new Promise(function(resolve) {
+			try {
+				const img = new Image();
+				img.onload = function() {
+					try {
+						const scale = Math.min(1, (maxSide || 1280) / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height));
+						if (scale >= 0.98 && dataUrl.length < 900000) { resolve(dataUrl); return; }
+						const canvas = document.createElement("canvas");
+						canvas.width = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+						canvas.height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+						const ctx = canvas.getContext("2d");
+						ctx.fillStyle = "#fff";
+						ctx.fillRect(0, 0, canvas.width, canvas.height);
+						ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+						resolve(canvas.toDataURL("image/jpeg", 0.86));
+					} catch (e) { resolve(dataUrl); }
+				};
+				img.onerror = function() { resolve(dataUrl); };
+				img.src = dataUrl;
+			} catch (e) { resolve(dataUrl); }
+		});
+	};
+	var imageUrlToDataURL = async function(url) {
+		let src = String(url || "").trim();
+		if (!src) throw new Error("图片地址为空");
+		if (/^data:image\//i.test(src)) return await downscaleDataURL(src, 1280);
+		if (src.startsWith("//")) src = location.protocol + src;
+		else src = new URL(src, location.href).href;
+		const buf = await gmFetchBinary(src, 20000);
+		let mime = "image/png";
+		if (/\.(jpe?g)(\?|#|$)/i.test(src)) mime = "image/jpeg";
+		else if (/\.webp(\?|#|$)/i.test(src)) mime = "image/webp";
+		else if (/\.gif(\?|#|$)/i.test(src)) mime = "image/gif";
+		const dataUrl = await blobToDataURL(new Blob([buf], { type: mime }));
+		return await downscaleDataURL(dataUrl, 1280);
+	};
+	var transcribeImage = async function(dataUrl, cfg) {
+		const systemPrompt = "你是一个OCR文字识别助手。请把图片中的全部文字、代码、公式、选项原样转写出来；如果图片是代码，保留原有换行和缩进；只输出转写内容，不要解答题目。";
+		return await callAIChat(cfg, [
+			{ role: "system", content: systemPrompt },
+			{ role: "user", content: [
+				{ type: "text", text: "请转写这张图片里的内容。" },
+				{ type: "image_url", image_url: { url: dataUrl } }
+			] }
+		], { temperature: 0, maxTokens: 1500 });
+	};
+	var normalizeAnswerText = function(text) {
+		let s = String(text == null ? "" : text).replace(/\r\n?/g, "\n").trim();
+		s = s.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+		s = s.replace(/^```[a-zA-Z0-9_-]*\s*\n?/, "").replace(/\n?```\s*$/, "").trim();
+		return s;
+	};
+	var stripOptionPrefix = function(text) {
+		return String(text == null ? "" : text)
+			.replace(/^\s*[\(（\[【]?\s*[A-Ha-h]\s*[\)）\]】]?\s*[.、．:：]\s*/, "")
+			.replace(/\s+/g, " ").trim();
+	};
+	var parseChoiceAnswer = function(rawAnswer, options, isMulti) {
+		const answer = normalizeAnswerText(rawAnswer).replace(/\*\*/g, "").replace(/[“”"']/g, "").trim();
+		const n = options.length;
+		const validLetter = function(ch) { const idx = ch.toUpperCase().charCodeAt(0) - 65; return idx >= 0 && idx < n ? idx : -1; };
+		let picked = [];
+		const pushIdx = function(idx) { if (idx >= 0 && picked.indexOf(idx) === -1) picked.push(idx); };
+		const parseLetters = function(str) {
+			const out = [];
+			const re = /[A-Ha-h]/g;
+			let m;
+			while ((m = re.exec(str))) { const idx = validLetter(m[0]); if (idx >= 0) out.push(idx); }
+			return out;
+		};
+		// 1) 显式“答案/选项为 …”后面的字母
+		const explicit = answer.match(/(?:正确)?(?:答案|选项|选择|选|是|为)\s*[是为:：]?\s*[*【\[（(]?\s*([A-Ha-h](?:[\s,，、和及与&/+]*[A-Ha-h])*)/);
+		if (explicit) parseLetters(explicit[1]).forEach(pushIdx);
+		// 1.1) “选项A和选项B”“选A、选B”这类每个字母前都带“选项/选”的写法
+		const optWordRe = /(?:选项|选)\s*[*【\[（(]?\s*([A-Ha-h])(?![A-Za-z])/g;
+		let optWordMatch;
+		while ((optWordMatch = optWordRe.exec(answer))) { pushIdx(validLetter(optWordMatch[1])); }
+		// 2) 整个回答基本只有选项字母，如 "A"、"ABD"、"A、C"
+		if (!picked.length) {
+			const bare = answer.replace(/[\s,，、和及与&/+.;；。!！*【】\[\]()（）:：]/g, "");
+			if (/^[A-Ha-h]{1,8}$/.test(bare)) parseLetters(bare).forEach(pushIdx);
+		}
+		// 3) 首行里独立出现的字母，如 "A 正确"、"B. xxx"
+		if (!picked.length) {
+			const firstLine = answer.split(/\n/)[0];
+			const tokens = firstLine.match(/(?:^|[^A-Za-z])([A-Ha-h])(?=$|[^A-Za-z])/g);
+			if (tokens && tokens.length <= 8) {
+				tokens.forEach(function(tok) {
+					const ch = tok.replace(/[^A-Ha-h]/g, "");
+					if (ch) pushIdx(validLetter(ch));
+				});
+			}
+		}
+		// 4) 匹配选项原文（去掉 A. 前缀后），优先最长文本，避免短选项误命中
+		const normOpts = options.map(function(opt, i) { return { i: i, t: stripOptionPrefix(String(opt == null ? "" : opt)) }; });
+		normOpts.sort(function(a, b) { return b.t.length - a.t.length; });
+		const answerNorm = stripOptionPrefix(answer);
+		const matchedTexts = [];
+		for (let oi = 0; oi < normOpts.length; oi++) {
+			const t = normOpts[oi].t;
+			if (t.length < 2) continue;
+			if (matchedTexts.some(function(mt) { return mt.indexOf(t) !== -1; })) continue;
+			if (answer.indexOf(t) !== -1 || answerNorm === t) {
+				pushIdx(normOpts[oi].i);
+				matchedTexts.push(t);
+			}
+		}
+		if (!isMulti && picked.length > 1) picked = [picked[0]];
+		if (isMulti) picked.sort(function(a, b) { return a - b; });
+		return picked;
+	};
+	var parseFillAnswer = function(answer) {
+		const text = String(answer || "").trim();
+		const fillMatch = text.match(/第[一二三四五六七八九十\d]+空[：:]\s*([\s\S]*?)(?=\n\s*第[一二三四五六七八九十\d]+空[：:]|$)/g);
+		if (fillMatch && fillMatch.length) {
+			const arr = fillMatch.map(function(m) {
+				return m.replace(/^第[一二三四五六七八九十\d]+空[：:]\s*/, "").replace(/\n+$/g, "").trim();
+			}).filter(function(s) { return s !== ""; });
+			if (arr.length === 1) return arr[0];
+			if (arr.length > 1) return arr;
+		}
+		const lines = text.split(/\n+/).map(function(s) { return s.trim(); }).filter(Boolean);
+		const numbered = lines.map(function(s) { return s.replace(/^\s*\d+\s*[.、．]\s*/, "").replace(/^空\s*\d+\s*[：:、]?\s*/, "").trim(); }).filter(Boolean);
+		if (numbered.length >= 2) return numbered;
+		return text.replace(/^第[一二三四五六七八九十\d]+空[：:]?\s*/, "").trim();
+	};
+
 	async function getAnswerAI(questionData) {
+		lastAIError = "";
 		const config = getConfig();
 		if (!config.gpt) return null;
-	var rawKey = (config.gptKey || "").trim();
-	if (!rawKey) { console.warn("[AI] 未填写 API Key，跳过 AI 兜底"); return null; }
-	config.gptKey = rawKey;
-		
+		const rawKey = String(config.gptKey || "").trim();
+		if (!rawKey) {
+			lastAIError = "未填写 API Key，已跳过 AI 答题";
+			console.warn("[AI] " + lastAIError);
+			return null;
+		}
 		try {
-			const baseURL = config.gptBaseURL || "https://api.deepseek.com/v1";
-			const model = config.gptModel || "deepseek-chat";
-			var normalizedBase = (baseURL || "").replace(/\/+$/, "");
-			if (!/\/chat\/completions$/.test(normalizedBase)) normalizedBase += "/chat/completions";
-			
-			let systemPrompt = "你是一个学习助手，请根据题目给出准确答案。";
-			if (questionData.type === "4" || questionData.type === "5" || questionData.type === "6") {
-				systemPrompt = "你是一个学习助手，请根据题目给出简洁准确的简答题答案，不要多余解释。";
-			}
-			if (questionData.type === "2") {
-				systemPrompt = "你是一个学习助手，请根据填空题给出准确答案。如果有多个空，请按'第一空：答案\\n第二空：答案\\n第三空：答案...'的格式返回，不要多余解释。";
-			}
-			if (questionData.type === "3") {
-				systemPrompt = "你是一个学习助手，请根据判断题给出准确答案。只需要回答'正确'或'错误'，不要多余解释。";
-			}
-			if (questionData.type === "1") {
-				systemPrompt = "你是一个学习助手，请根据多选题给出准确答案。请列出所有正确选项的字母，比如'ABD'，不要多余解释。";
-			}
-			if (questionData.type === "0") {
-				systemPrompt = "你是一个学习助手，请根据单选题给出准确答案。请列出正确选项的字母，比如'A'，不要多余解释。";
-			}
-			
-			const response = await new Promise((resolve, reject) => {
-				_GM_xmlhttpRequest({
-					method: "POST",
-					url: normalizedBase,
-					headers: {
-						"Content-Type": "application/json",
-						"Authorization": "Bearer " + config.gptKey
-					},
-					data: JSON.stringify({
-						model: model,
-						messages: [
-							{ role: "system", content: systemPrompt },
-							{ role: "user", content: questionData.question }
-						],
-						temperature: 0.3,
-						max_tokens: 1000
-					}),
-					timeout: 30000,
-					onload: (res) => resolve(res),
-					onerror: (err) => reject(err),
-					ontimeout: () => reject("timeout")
-				});
-			});
-			
-			const httpStatus = response.status || 0;
-			if (httpStatus && httpStatus !== 200) {
-				console.error("[AI] 接口返回异常状态:", httpStatus, (response.responseText || "").slice(0, 300));
+			const qType = String(questionData.type == null ? "" : questionData.type);
+			const questionText = String(questionData.question || "").trim();
+			const options = Array.isArray(questionData.options) ? questionData.options.slice() : [];
+			const images = Array.isArray(questionData.images) ? questionData.images.slice(0, 6) : [];
+			if (!questionText && !options.length && !images.length) {
+				lastAIError = "未能从页面识别到题目内容";
 				return null;
 			}
-			const data = JSON.parse(response.responseText);
-			if (data.choices && data.choices[0] && data.choices[0].message) {
-				let answer = data.choices[0].message.content.trim();
-				console.log("AI原始回答:", answer);
-				
-				// 如果是选择题，提取选项
-				if (questionData.type === "0" || questionData.type === "1") {
-					if (questionData.options) {
-						let matchedOptions = [];
-						
-						// 1. 先尝试匹配所有选项文本
-						for (let i = 0; i < questionData.options.length; i++) {
-							if (answer.includes(questionData.options[i])) {
-								matchedOptions.push(questionData.options[i]);
-								console.log("AI匹配到选项文本:", questionData.options[i]);
-							}
-						}
-						
-						// 2. 如果文本匹配没找到，尝试数字智能匹配
-						if (matchedOptions.length === 0) {
-							const answerNumbers = answer.match(/\d+\.?\d*/g);
-							if (answerNumbers) {
-								console.log("AI回答中的数字:", answerNumbers);
-								for (let i = 0; i < questionData.options.length; i++) {
-									const optionNumbers = questionData.options[i].match(/\d+\.?\d*/g);
-									if (optionNumbers) {
-										for (let j = 0; j < answerNumbers.length; j++) {
-											for (let k = 0; k < optionNumbers.length; k++) {
-												if (parseFloat(answerNumbers[j]) === parseFloat(optionNumbers[k])) {
-													if (!matchedOptions.includes(questionData.options[i])) {
-														matchedOptions.push(questionData.options[i]);
-														console.log("AI数字匹配成功:", answerNumbers[j], "==", optionNumbers[k], "->", questionData.options[i]);
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-						
-						// 3. 再尝试匹配A/B/C/D字母（支持多选，如"ABD"）
-						if (matchedOptions.length === 0) {
-							let letterMatch = answer.match(/答案[是为:：]?\s*\**([A-Da-d]+)\**/);
-					if (!letterMatch) letterMatch = answer.match(/(?:^|[\s,，、:：;；])([A-Da-d]{1,4})(?=[\s,，、。.;；]|$)/);
-							if (letterMatch) {
-								const letters = letterMatch[1].toUpperCase().split("");
-								for (let i = 0; i < letters.length; i++) {
-									const index = letters[i].charCodeAt(0) - 65;
-									if (index >= 0 && index < questionData.options.length) {
-										matchedOptions.push(questionData.options[index]);
-										console.log("AI匹配到字母:", letters[i], "->", questionData.options[index]);
-									}
-								}
-							}
-						}
-						
-						// 单选题只取第一个，多选题返回所有
-						if (matchedOptions.length > 0) {
-							if (questionData.type === "0" && matchedOptions.length > 1) {
-								console.log("单选题匹配到多个，只取第一个:", matchedOptions[0]);
-								return [matchedOptions[0]];
-							}
-							console.log("选择题最终匹配:", matchedOptions);
-							return matchedOptions;
-						}
-					}
+			const mainCfg = {
+				baseURL: config.gptBaseURL || "https://api.deepseek.com/v1",
+				key: rawKey,
+				model: config.gptModel || "deepseek-chat",
+				timeout: Number(config.aiTimeout) || 60
+			};
+			const visionModel = String(config.visionModel || "").trim();
+			const visionCfg = visionModel ? {
+				baseURL: String(config.visionBaseURL || "").trim() || mainCfg.baseURL,
+				key: String(config.visionKey || "").trim() || mainCfg.key,
+				model: visionModel,
+				timeout: mainCfg.timeout
+			} : null;
+			const directVision = !visionCfg && looksLikeVisionModel(mainCfg.model);
+
+			// 1) 图片题：用识图模型转成文字；当前模型本身支持视觉时直接把图片带进对话
+			const transcriptLines = [];
+			const directImages = [];
+			let imageNote = "";
+			for (let i = 0; i < images.length; i++) {
+				const img = images[i] || {};
+				const imgUrl = String(img.url || "").trim();
+				if (!imgUrl) continue;
+				const label = (img.id || ("图" + (i + 1))) + "（" + (img.where || "题干") + "）";
+				if (!visionCfg && !directVision) {
+					transcriptLines.push(label + "：当前模型不支持识图，图片未识别");
+					if (!imageNote) imageNote = "检测到图片题，但当前模型（" + mainCfg.model + "）不支持识图，请到设置中填写识图模型（如 qwen-vl-max / glm-4v-flash）";
+					continue;
 				}
-				// 填空题：解析"第一空：xxx\n第二空：xxx"格式
-				if (questionData.type === "2") {
-					var fillAnswers = null;
-					var fillMatch = answer.match(/第[一二三四五六七八九十\d]+空[：:]\s*(.*?)(?=\n第[一二三四五六七八九十\d]+空[：:]|$)/g);
-					if (fillMatch && fillMatch.length > 1) {
-						fillAnswers = fillMatch.map(function(m){ return m.replace(/^第[一二三四五六七八九十\d]+空[：:]\s*/, "").trim(); });
+				try {
+					let dataUrl = visionTranscriptCache[imgUrl];
+					if (!dataUrl) {
+						dataUrl = await imageUrlToDataURL(imgUrl);
+						visionTranscriptCache[imgUrl] = dataUrl;
+					}
+					if (visionCfg) {
+						let text = visionTranscriptCache["txt:" + imgUrl];
+						if (!text) {
+							text = await transcribeImage(dataUrl, visionCfg);
+							visionTranscriptCache["txt:" + imgUrl] = text;
+						}
+						transcriptLines.push(label + "：\n" + text);
 					} else {
-						var lines = answer.split(/\n+/).map(function(s){ return s.trim(); }).filter(Boolean);
-						var numbered = lines.map(function(s){ return s.replace(/^\s*\d+\s*[.、．]\s*/, "").replace(/^空\s*\d+\s*[：:、]?\s*/, "").trim(); }).filter(Boolean);
-						if (numbered.length >= 2) fillAnswers = numbered;
+						directImages.push(dataUrl);
 					}
-					if (fillAnswers && fillAnswers.length > 1) {
-						console.log("AI填空题拆分:", fillAnswers);
-						return fillAnswers;
-					}
+				} catch (e) {
+					transcriptLines.push(label + "：图片读取失败（" + (e && e.message ? e.message : "未知错误") + "）");
 				}
-				return answer;
 			}
-			return null;
+			if (imageNote) console.warn("[AI] " + imageNote);
+
+			// 2) 组装提示词（含题干、全部选项、图片转写文本）
+			const letters = "ABCDEFGHIJ";
+			let promptText = "题目：" + questionText;
+			if (options.length) {
+				promptText += "\n\n选项：";
+				for (let i = 0; i < options.length; i++) {
+					let opt = String(options[i] == null ? "" : options[i]).trim();
+					if (opt.indexOf("\n") !== -1) opt = opt.replace(/\n+/g, " ");
+					if (!/^[A-J][.、．:：\s]/i.test(opt)) opt = (letters[i] || String(i + 1)) + ". " + opt;
+					promptText += "\n" + opt;
+				}
+			}
+			if (transcriptLines.length) promptText += "\n\n【图片内容转写】\n" + transcriptLines.join("\n");
+			if (imageNote) promptText += "\n（注意：" + imageNote + "）";
+
+			// 3) 按题型给系统提示词
+			let systemPrompt = "你是一个答题助手。请根据题目给出准确答案，不要多余解释。";
+			if (qType === "0") systemPrompt = "你是一个答题助手。请根据题目和选项选出唯一正确的一项。只输出正确选项的字母（例如 A），不要解释。";
+			else if (qType === "1") systemPrompt = "你是一个答题助手。请根据题目和选项选出所有正确选项。只输出正确选项的字母，按字母顺序连写（例如 ABD），不要解释。";
+			else if (qType === "2") systemPrompt = "你是一个答题助手。请根据题目填写空格。如果有多个空，请按“第一空：答案\\n第二空：答案\\n第三空：答案…”的格式返回，不要多余解释。";
+			else if (qType === "3") systemPrompt = "你是一个答题助手。请根据题目判断正误，只回答“正确”或“错误”，不要解释。";
+			else if (qType === "7") systemPrompt = "你是一个答题助手。请根据题目给出准确的计算过程与最终结果，步骤简洁清晰；如果题目是编程题，只给出完整代码，不要多余解释。";
+			else if (qType === "4" || qType === "5" || qType === "6") systemPrompt = "你是一个答题助手。请根据题目给出简洁准确的答案，不要多余解释；编程题只给出完整代码。";
+
+			const messages = [
+				{ role: "system", content: systemPrompt },
+				{
+					role: "user",
+					content: directImages.length
+						? [{ type: "text", text: promptText }].concat(directImages.map(function(u) { return { type: "image_url", image_url: { url: u } }; }))
+						: promptText
+				}
+			];
+			let answer;
+			try {
+				answer = await callAIChat(mainCfg, messages, { maxTokens: 2000 });
+			} catch (e) {
+				if (!directImages.length) throw e;
+				console.warn("[AI] 带图请求失败，改为纯文本重试:", e && e.message);
+				answer = await callAIChat(mainCfg, [
+					{ role: "system", content: systemPrompt },
+					{ role: "user", content: promptText + "\n（注意：图片内容未能识别，请仅根据可见文字作答）" }
+				], { maxTokens: 2000 });
+			}
+			answer = normalizeAnswerText(answer);
+			if (!answer) throw new Error("模型返回内容为空");
+			console.log("AI原始回答:", answer);
+
+			// 4) 解析答案
+			if (qType === "0" || qType === "1") {
+				if (options.length) {
+					const picked = parseChoiceAnswer(answer, options, qType === "1");
+					if (picked.length) {
+						const selected = picked.map(function(idx) { return options[idx]; });
+						console.log("AI匹配到选项:", selected);
+						return selected;
+					}
+					lastAIError = "AI 回答未匹配到选项：" + answer.slice(0, 80);
+					console.warn("[AI] " + lastAIError);
+					return null;
+				}
+			}
+			if (qType === "3") {
+				const compact = answer.replace(/\s+/g, "");
+				if (/不正确|不对|错误|错|×|false|否|^F$/i.test(compact)) return "错误";
+				if (/正确|对|√|true|是|^T$/i.test(compact)) return "正确";
+				lastAIError = "AI 判断结果无法识别：" + answer.slice(0, 80);
+				console.warn("[AI] " + lastAIError);
+				return null;
+			}
+			if (qType === "2") {
+				const fill = parseFillAnswer(answer);
+				if (fill != null && fill !== "") return fill;
+			}
+			answer = answer.replace(/^(?:参考答案|答案|答)[：:]\s*/, "").trim();
+			return answer;
 		} catch (e) {
-			console.error("AI答题失败:", e);
+			lastAIError = e && e.message ? e.message : String(e);
+			console.error("[AI] 答题失败:", lastAIError, e);
 			return null;
 		}
 	}
 
-var getAnswers = (questionData, windowz = _unsafeWindow) => {
-		let server = new ServerApi(windowz);
-		const config = getConfig();
-		const promises = [
-			server.getAnswer(questionData),
-			server.getAnswer2(questionData),
-			server.getAnswer4(questionData)
-		];
-		const aiPromise = getAnswerAI(questionData).then(answer => {
-			if (answer) {
-				return {
-					form: config.gptService || "AI",
-					answer: Array.isArray(answer) ? answer : [answer]
-				};
+var isUsableAnswer = function(item) {
+			if (!item) return false;
+			const raw = Array.isArray(item.answer) ? item.answer : [item.answer];
+			const list = raw.map(x => String(x == null ? "" : x).trim()).filter(Boolean);
+			if (!list.length) return false;
+			return list.some(s => s !== "略" && !/付费题库|暂无答案|未找到|未收录|请购买|请关注|公众号|加群|客服|获取失败/.test(s));
+		};
+
+		var getAnswers = async (questionData, windowz = _unsafeWindow) => {
+			const server = new ServerApi(windowz);
+			const config = getConfig();
+			const aiForm = config.gptService || "AI";
+			const results = await Promise.all([
+				server.getAnswer(questionData),
+				(config.yztoken || "").trim() ? server.getAnswer2(questionData) : Promise.resolve({ form: "一之题库", answer: "" }),
+				server.getAnswer4(questionData)
+			]);
+			if (!config.gpt || results.some(isUsableAnswer)) {
+				results.push({ form: aiForm, answer: [], skipped: true });
+				return results;
 			}
-			return { form: "AI", answer: [] };
-		}).catch(() => ({ form: "AI", answer: [] }));
-		promises.push(aiPromise);
-		return Promise.all(promises);
-	};
+			try {
+				const answer = await getAnswerAI(questionData);
+				if (answer) {
+					results.push({
+						form: aiForm,
+						answer: Array.isArray(answer) ? answer : [answer]
+					});
+				} else {
+					results.push({ form: aiForm, answer: [], error: lastAIError || "" });
+				}
+			} catch (err) {
+				results.push({ form: aiForm, answer: [], error: String(err) });
+			}
+			return results;
+		};
+
 	var sanitizeAnswerText = function(text) {
 		if (text == null) return "";
-		var s = String(text);
-		s = s.replace(/<script[\s\S]*?<\/script>/gi, "");
-		s = s.replace(/on\w+\s*=\s*["'][^"']*["']/gi, "");
-		s = s.replace(/javascript\s*:/gi, "");
-		s = s.replace(/<[^>]+>/g, "");
-		return s.trim();
+		let s = String(text).replace(/\r\n?/g, "\n");
+		s = s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+		s = s.split("\n").map(function(line) {
+			return line.replace(/^ +/, function(m) { return new Array(m.length + 1).join("&nbsp;"); });
+		}).join("<br/>");
+		return s;
 	};
+
 	var fillAnswer = (answer, questionData, html, iframeWindow) => {
 		answer = answer.filter((item) => item.answer.length > 0), console.log(answer);
 		for (let i = 0; i < answer.length; i++) {
@@ -3198,19 +3773,37 @@ var getAnswers = (questionData, windowz = _unsafeWindow) => {
 			default: return false;
 		}
 	};
+	var normalizeForMatch = function(text) {
+		let s = String(text == null ? "" : text).replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+		s = s.replace(/^[\(（\[【]?\s*[A-Ha-h]\s*[\)）\]】]?\s*[.、．:：]\s*/, "");
+		return s.toLowerCase();
+	};
 	var matchAnswer = (answer, options) => {
 		answer = ((answer2) => {
 			if (answer2 instanceof Array) {
-				answer2 = answer2.filter(function(item) {
-					return null !== item;
-				});
+				answer2 = answer2.filter(function(item) { return null !== item; });
 				for (let i2 = 0; i2 < answer2.length; i2++) answer2[i2] = removeHtml(answer2[i2]);
 			} else "string" == typeof answer2 && (answer2 = cl(answer2));
 			return answer2;
 		})(answer);
-		for (var matchArr = [], i = 0; i < answer.length; i++) for (var j = 0; j < options.length; j++) answer[i] == options[j] && matchArr.push(j);
+		const matchArr = [];
+		const add = function(j) { if (j >= 0 && j < options.length && matchArr.indexOf(j) === -1) matchArr.push(j); };
+		for (let i = 0; i < answer.length; i++) {
+			const raw = String(answer[i] == null ? "" : answer[i]);
+			const norm = normalizeForMatch(raw);
+			for (let j = 0; j < options.length; j++) {
+				const opt = String(options[j] == null ? "" : options[j]);
+				if (raw === opt || (norm && norm === normalizeForMatch(opt))) add(j);
+			}
+			// 题库/AI 返回纯字母（如 "A"、"ABD"）时按字母下标匹配
+			if (!matchArr.length && /^[A-Ha-h]{1,8}$/.test(raw.trim())) {
+				const letters = raw.trim().toUpperCase().split("");
+				for (let k = 0; k < letters.length; k++) add(letters[k].charCodeAt(0) - 65);
+			}
+		}
 		return matchArr;
 	};
+
 	var clearCurrent = (item, iframeWindow) => {
 		(0, jquery.default)(item).find(".answerBg, .textDIV, .eidtDiv").each(function() {
 			((0, jquery.default)(this).find(".check_answer").length || (0, jquery.default)(this).find(".check_answer_dx").length) && (0, jquery.default)(this).click();
@@ -3293,6 +3886,7 @@ var getAnswers = (questionData, windowz = _unsafeWindow) => {
 		}
 		homework() {
 			return new Promise(async (resolve) => {
+				try { decode(_unsafeWindow); } catch (e) { console.warn("字体解码失败", e); }
 				const Timu = _unsafeWindow.document.querySelectorAll(".questionLi");
 				if (!Timu) return void resolve();
 				let ques = [];
@@ -3312,6 +3906,7 @@ var getAnswers = (questionData, windowz = _unsafeWindow) => {
 		}
 		exam() {
 			return new Promise(async (resolve) => {
+				try { decode(_unsafeWindow); } catch (e) { console.warn("字体解码失败", e); }
 				this.askStore.reset(), this.askStore.count = 1, this.askStore.task.name = "考试";
 				let data = getQuestion("3", _unsafeWindow.document.body);
 				this.askStore.insert(data), this.askStore.task.work.inx = 0;
